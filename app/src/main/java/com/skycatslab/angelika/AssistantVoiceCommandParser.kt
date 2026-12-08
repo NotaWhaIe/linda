@@ -52,9 +52,10 @@ internal object AssistantVoiceCommandParser {
         } ?: -1
     }
 
-    // Only the user-configured wake name is valid. There is no legacy alias.
-    private fun acceptedNames(savedName: String): List<List<String>> =
-        listOf(words(savedName)).filter { it.isNotEmpty() }
+    private fun acceptedNames(savedName: String): List<List<String>> {
+        val spokenName = if (savedName.trim().equals("Jarvis", ignoreCase = true)) "Джарвис" else savedName
+        return listOf(words(spokenName)).filter { it.isNotEmpty() }
+    }
 
     /** Match a whole wake-name token sequence, never an arbitrary substring. */
     fun containsSavedName(phrase: String, savedName: String): Boolean {
@@ -64,8 +65,8 @@ internal object AssistantVoiceCommandParser {
 
     /**
      * Cheap, offline gate before any intent API request or local command dispatch.
-     * A standalone name is NOT a command. Only the exact name + "привет"
-     * opens the conversational mode; all other greetings are ignored.
+     * This gate handles local and intent commands addressed to the configured
+     * assistant name. The standalone name opens ChatGPT before this gate.
      *
      * Match whole Vosk tokens and listed Russian inflection stems, never arbitrary
      * substrings of the entire phrase. The final intent is still determined downstream.
@@ -77,9 +78,6 @@ internal object AssistantVoiceCommandParser {
             .firstOrNull { (_, offset) -> offset >= 0 } ?: return false
         val tail = utterance.take(match.second) + utterance.drop(match.second + match.first.size)
         if (tail.isEmpty()) return false
-        // "Линда, привет" is handled separately without API; no other greeting
-        // ("салют", "поговорим") is a command to launch ChatGPT.
-        if (isDirectChatGptGreeting(phrase, savedName)) return false
         val tokens = tail.toSet()
         fun stem(vararg roots: String): Boolean = tail.any { word -> roots.any { word.startsWith(it) } }
         fun exact(vararg variants: String): Boolean = variants.any { it in tokens }
@@ -106,19 +104,11 @@ internal object AssistantVoiceCommandParser {
 
     /** A single entry point for deciding if speech may be routed. */
     fun isAllowedAddressedSpeech(phrase: String, savedName: String): Boolean =
-        isDirectChatGptGreeting(phrase, savedName) || hasSupportedCommandMarker(phrase, savedName)
+        hasSupportedCommandMarker(phrase, savedName)
 
     fun isBareName(phrase: String, savedName: String): Boolean {
         val actual = words(phrase)
         return acceptedNames(savedName).any { actual == it }
-    }
-
-    /** Only the exact greeting opens ChatGPT. A bare name is NOT a greeting. */
-    fun isDirectChatGptGreeting(phrase: String, savedName: String): Boolean {
-        val actual = words(phrase)
-        return acceptedNames(savedName).any { name ->
-            actual == name + "привет"
-        }
     }
 
     private val units = mapOf(

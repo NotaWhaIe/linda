@@ -90,13 +90,13 @@ import java.util.Locale
 
 /** Clock in idle mode, scrolling transcript and events during a Realtime conversation. */
 class MainActivity : ComponentActivity() {
-    private var accessibilityEnabled by mutableStateOf(false)
+    private var accessibilityGranted by mutableStateOf(false)
+    private var accessibilityConnected by mutableStateOf(false)
     private var brightnessPermissionGranted by mutableStateOf(false)
     // Voice command is applied only after the user grants WRITE_SETTINGS and returns.
     private var pendingVoiceBrightnessChange: AssistantDeviceLevels.Change? = null
     private var clockResumed = false
     private var settingsOpenedAutomatically = false
-    private var resumeListeningAfterAccessibility = false
     private var recoveryProbeAttempted = false
 
     companion object {
@@ -175,34 +175,38 @@ class MainActivity : ComponentActivity() {
         if (brightnessPermissionGranted && CassandraState.serviceActive.value) {
             sendServiceAction(CassandraListeningService.ACTION_SYNC_DEVICE_PROFILES)
         }
-        accessibilityEnabled = AccessibilityGate.isEnabled(this)
+        refreshAccessibility()
         MonitorLog.add(this, "MAIN_ACTIVITY_RESUMED backgroundVoice=${ChatGptBridge.backgroundSessionActive(this)} " +
-            "serviceActive=${CassandraState.serviceActive.value} accessibility=$accessibilityEnabled")
+            "serviceActive=${CassandraState.serviceActive.value} " +
+            "accessibilityGranted=$accessibilityGranted accessibilityConnected=$accessibilityConnected")
         // In the one-button Voice overlay flow, hide the overlay only once
         // these clock screens have resumed. Restart Vosk after the UI handoff.
         window.decorView.post { ChatGptUiMonitor.clockResumedAfterVoice(this) }
-        if (!accessibilityEnabled) {
-            resumeListeningAfterAccessibility = true
-            if (CassandraState.serviceActive.value) {
-                sendServiceAction(CassandraListeningService.ACTION_PAUSE)
-            }
-            CassandraState.status.value = "Accessibility выключена — включите службу"
-        } else if (hasMicrophonePermission() && !CassandraState.serviceActive.value &&
-            ChatGptBridge.recoveryRequired(this) && !recoveryProbeAttempted) {
-            beginStaleVoiceRecovery("activity_resume")
-        } else if (hasMicrophonePermission() && !CassandraState.serviceActive.value &&
-            !ChatGptBridge.backgroundSessionActive(this)) {
-            sendServiceAction(CassandraListeningService.ACTION_START)
-        } else if (resumeListeningAfterAccessibility && hasMicrophonePermission() &&
-            !ChatGptBridge.backgroundSessionActive(this) && !CassandraState.isTalking.value) {
-            resumeListeningAfterAccessibility = false
-            sendServiceAction(CassandraListeningService.ACTION_START)
-        }
+        startListeningServiceIfNeeded("activity_resume")
     }
 
     override fun onPause() {
         clockResumed = false
         super.onPause()
+    }
+
+    private fun refreshAccessibility(): Boolean {
+        val granted = AccessibilityGate.isGranted(this)
+        val connected = granted && AccessibilityGate.isConnected(this)
+        if (granted == accessibilityGranted && connected == accessibilityConnected) return false
+        accessibilityGranted = granted
+        accessibilityConnected = connected
+        MonitorLog.add(this, "ACCESSIBILITY_UI_STATE_CHANGED granted=$granted connected=$connected")
+        return true
+    }
+
+    private fun startListeningServiceIfNeeded(source: String) {
+        if (!accessibilityGranted || !hasMicrophonePermission() || CassandraState.serviceActive.value) return
+        if (ChatGptBridge.recoveryRequired(this)) {
+            beginStaleVoiceRecovery(source)
+        } else if (!ChatGptBridge.backgroundSessionActive(this)) {
+            sendServiceAction(CassandraListeningService.ACTION_START)
+        }
     }
 
     /**
@@ -212,7 +216,8 @@ class MainActivity : ComponentActivity() {
      */
     private fun beginStaleVoiceRecovery(source: String) {
         if (recoveryProbeAttempted || !hasMicrophonePermission() ||
-            CassandraState.serviceActive.value || !AccessibilityGate.isEnabled(this) ||
+            CassandraState.serviceActive.value || !AccessibilityGate.isGranted(this) ||
+            !AccessibilityGate.isConnected(this) ||
             !ChatGptBridge.recoveryRequired(this)) return
 
         recoveryProbeAttempted = true
@@ -271,21 +276,12 @@ class MainActivity : ComponentActivity() {
         )
         window.navigationBarColor = android.graphics.Color.BLACK
 
-        accessibilityEnabled = AccessibilityGate.isEnabled(this)
-        if (!accessibilityEnabled) {
-            // Keep the clock accessible. Settings open only on the user's tap,
-            // so Android cannot trap the user in repeated settings navigation.
-            CassandraState.status.value = "Accessibility выключена — включите службу"
-        }
-        if (accessibilityEnabled && hasMicrophonePermission() && !CassandraState.serviceActive.value &&
-            !ChatGptBridge.backgroundSessionActive(this)) {
-            sendServiceAction(CassandraListeningService.ACTION_START)
-        }
+        refreshAccessibility()
 
         setContent {
             var microphoneAllowed by remember { mutableStateOf(hasMicrophonePermission()) }
             var showSettings by remember { mutableStateOf(false) }
-            var showAccessibilityExplanation by remember { mutableStateOf(!accessibilityEnabled) }
+            var showAccessibilityExplanation by remember { mutableStateOf(!accessibilityGranted) }
             var assistantSettings by remember { mutableStateOf(AssistantClockSettingsStore.load(this)) }
             LaunchedEffect(showSettings) {
                 while (true) {
@@ -293,8 +289,7 @@ class MainActivity : ComponentActivity() {
                     delay(3_000L)
                 }
             }
-            // ADB can enable Accessibility while this Activity stays in the foreground.
-            // onResume() is not called in that case, so refresh the Compose state here.
+            // A service reconnect does not cause this Activity to resume.
             LaunchedEffect(Unit) {
                 while (true) {
                     delay(1_500L)
@@ -304,30 +299,8 @@ class MainActivity : ComponentActivity() {
                         MonitorLog.add(this@MainActivity,
                             "MICROPHONE_PERMISSION_UI_CHANGED allowed=$micAllowedNow source=poll")
                     }
-                    val enabledNow = AccessibilityGate.isEnabled(this@MainActivity)
-                    if (enabledNow != accessibilityEnabled) {
-                        accessibilityEnabled = enabledNow
-                        MonitorLog.add(this@MainActivity,
-                            "ACCESSIBILITY_UI_STATE_CHANGED enabled=$enabledNow source=poll")
-                        if (enabledNow) {
-                            resumeListeningAfterAccessibility = false
-                            if (hasMicrophonePermission() && !CassandraState.serviceActive.value) {
-                                if (ChatGptBridge.recoveryRequired(this@MainActivity)) {
-                                    // ADB granted Accessibility while this Activity remained on screen.
-                                    // The persisted background flag may belong to the previous process;
-                                    // verify the real ChatGPT UI before restarting the microphone.
-                                    beginStaleVoiceRecovery("accessibility_poll")
-                                } else if (!ChatGptBridge.backgroundSessionActive(this@MainActivity)) {
-                                    sendServiceAction(CassandraListeningService.ACTION_START)
-                                }
-                            }
-                        } else {
-                            resumeListeningAfterAccessibility = true
-                            if (CassandraState.serviceActive.value) {
-                                sendServiceAction(CassandraListeningService.ACTION_PAUSE)
-                            }
-                            CassandraState.status.value = "Accessibility выключена — включите службу"
-                        }
+                    if (refreshAccessibility() && clockResumed) {
+                        startListeningServiceIfNeeded("accessibility_poll")
                     }
                 }
             }
@@ -345,8 +318,10 @@ class MainActivity : ComponentActivity() {
                 ActivityResultContracts.RequestPermission()
             ) { granted ->
                 microphoneAllowed = granted
-                if (granted && accessibilityEnabled) sendServiceAction(CassandraListeningService.ACTION_START)
-                else CassandraState.status.value = "Нужно разрешение на микрофон"
+                if (granted) {
+                    refreshAccessibility()
+                    startListeningServiceIfNeeded("microphone_permission")
+                } else CassandraState.status.value = "Нужно разрешение на микрофон"
             }
 
             var clockMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
@@ -368,7 +343,7 @@ class MainActivity : ComponentActivity() {
                 if (CassandraState.isTalking.value || CassandraState.showConversationLog.value) {
                     ConversationDebugScreen(
                         active = CassandraState.isTalking.value,
-                        assistantName = assistantSettings.name,
+                        assistantName = assistantSettings.displayName,
                         onToggleGuard = {
                             sendServiceAction(CassandraListeningService.ACTION_TOGGLE_MIC_GUARD)
                         },
@@ -420,7 +395,7 @@ class MainActivity : ComponentActivity() {
                     // Until permissions are granted, leave the active UI accessible.
                     val idleScreen = !CassandraState.alarmRinging.value &&
                         CassandraState.reminderVisibleId.longValue < 0L &&
-                        accessibilityEnabled && microphoneAllowed &&
+                        accessibilityConnected && microphoneAllowed &&
                         nowElapsed >= failedVoiceLaunchActiveUntil &&
                         nowElapsed - maxOf(recognizedTextMs, manualWakeAt, alertEventMs) >= 30_000L
                     LaunchedEffect(idleScreen) {
@@ -435,7 +410,7 @@ class MainActivity : ComponentActivity() {
                         )
                     } else ClockScreen(
                         clockMillis = clockMillis,
-                        assistantName = assistantSettings.name,
+                        assistantName = assistantSettings.displayName,
                         microphoneAllowed = microphoneAllowed,
                         onRequestMic = { permissionLauncher.launch(Manifest.permission.RECORD_AUDIO) },
                         onExit = { exitCompletely() },
@@ -450,29 +425,30 @@ class MainActivity : ComponentActivity() {
                             if (ChatGptBridge.backgroundSessionActive(this)) {
                                 ChatGptBridge.confirmEndedByUser(this)
                                 sendServiceAction(CassandraListeningService.ACTION_CONFIRM_VOICE_ENDED)
-                            } else if (accessibilityEnabled) {
+                            } else if (accessibilityGranted) {
                                 sendServiceAction(CassandraListeningService.ACTION_START)
                             } else {
                                 showAccessibilityExplanation = true
                             }
                         },
-                        accessibilityEnabled = accessibilityEnabled,
+                        accessibilityGranted = accessibilityGranted,
+                        accessibilityConnected = accessibilityConnected,
                         onOpenAccessibility = { showAccessibilityExplanation = true },
                         onOpenSettings = { showSettings = true }
                     )
                 }
-                if (showAccessibilityExplanation && !accessibilityEnabled) {
+                if (showAccessibilityExplanation && !accessibilityGranted) {
                     AlertDialog(
                         onDismissRequest = { showAccessibilityExplanation = false },
                         title = { Text("Разрешение для управления ChatGPT") },
                         text = {
                             Text(
-                                "Линда использует службу специальных возможностей, чтобы " +
+                                "${assistantSettings.displayName} использует службу специальных возможностей, чтобы " +
                                     "находить кнопки в приложении ChatGPT и запускать или " +
                                     "завершать голосовой разговор. Android предоставит службе " +
                                     "доступ к содержимому интерфейса ChatGPT.\n\n" +
                                     "Нажмите «Открыть настройки», выберите " +
-                                    "«LindaAI» и включите основной " +
+                                    "«${getString(R.string.app_name)}» и включите основной " +
                                     "переключатель. Подтвердите разрешение Android.\n\n" +
                                     "Пункт «Быстрый запуск» включать не нужно."
                             )
@@ -510,9 +486,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestChatGptVoiceEnd() {
-        if (!AccessibilityGate.isEnabled(this)) {
+        if (!AccessibilityGate.isGranted(this)) {
             CassandraState.status.value = "Включите Accessibility для завершения ChatGPT"
             openAccessibilitySettings()
+            return
+        }
+        if (!AccessibilityGate.isConnected(this)) {
+            CassandraState.status.value = "Служба специальных возможностей подключается"
             return
         }
         ChatGptBridge.requestEnd(this)
@@ -543,7 +523,7 @@ class MainActivity : ComponentActivity() {
         val who = when (it.kind) {
             DialogueKind.SYSTEM -> "СОБЫТИЕ"
             DialogueKind.USER -> "ВЫ"
-            DialogueKind.ASSISTANT -> AssistantClockSettingsStore.load(this).name.uppercase(Locale.getDefault())
+            DialogueKind.ASSISTANT -> AssistantClockSettingsStore.load(this).displayName
             DialogueKind.WARNING -> "ВНИМАНИЕ"
             DialogueKind.SOURCE -> "ИСТОЧНИК"
         }
@@ -566,7 +546,7 @@ class MainActivity : ComponentActivity() {
         // Nothing leaves the device before the user selects an app and sends it.
         val send = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
-            putExtra(Intent.EXTRA_SUBJECT, "Журнал ${AssistantClockSettingsStore.load(this@MainActivity).name}")
+            putExtra(Intent.EXTRA_SUBJECT, "Журнал ${AssistantClockSettingsStore.load(this@MainActivity).displayName}")
             putExtra(Intent.EXTRA_TEXT, text)
         }
         try {
@@ -581,7 +561,7 @@ class MainActivity : ComponentActivity() {
             PackageManager.PERMISSION_GRANTED
 
     private fun sendServiceAction(action: String, extra: Pair<String, Long>? = null) {
-        if (action == CassandraListeningService.ACTION_START && !AccessibilityGate.isEnabled(this)) {
+        if (action == CassandraListeningService.ACTION_START && !AccessibilityGate.isGranted(this)) {
             CassandraState.status.value = "Accessibility выключена — Vosk не запущен"
             return
         }
@@ -641,7 +621,7 @@ private fun ConversationDebugScreen(
             Box(Modifier.size(6.dp).background(
                 if (active) Color(0xFF63D997) else Color.Gray, CircleShape))
             Spacer(Modifier.width(6.dp))
-            Text("${assistantName.uppercase(Locale.getDefault())} · ДИАЛОГ", color = Color(0xFFE4EDF7),
+            Text("$assistantName · ДИАЛОГ", color = Color(0xFFE4EDF7),
                 fontSize = 12.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.width(8.dp))
             Text(
@@ -854,7 +834,8 @@ private fun ClockScreen(
     onDismissReminder: (Long) -> Unit,
     onCancelTimer: () -> Unit,
     onStopAlarm: () -> Unit,
-    accessibilityEnabled: Boolean,
+    accessibilityGranted: Boolean,
+    accessibilityConnected: Boolean,
     onOpenAccessibility: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
@@ -879,7 +860,7 @@ private fun ClockScreen(
     val recognized = CassandraState.wakeVoskHypothesis.value.ifBlank { "—" }
     // Label describes the actual state, not the action performed by tapping.
     val micTitle = if (isListening) "Включён" else "Выключен"
-    val permissionsMissing = !accessibilityEnabled || !microphoneAllowed
+    val permissionsMissing = !accessibilityGranted || !microphoneAllowed
     var permissionBlinkOn by remember { mutableStateOf(true) }
     LaunchedEffect(permissionsMissing) {
         permissionBlinkOn = true
@@ -908,7 +889,7 @@ private fun ClockScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        assistantName.uppercase(Locale.getDefault()), color = ClockTiles.Text,
+                        assistantName, color = ClockTiles.Text,
                         fontSize = 27.sp, fontWeight = FontWeight.Bold,
                         maxLines = 1, softWrap = false,
                         overflow = TextOverflow.Ellipsis,
@@ -916,8 +897,9 @@ private fun ClockScreen(
                     )
                     Spacer(Modifier.width(9.dp))
                     val statusLabel = when {
-                        !accessibilityEnabled -> "● Нужен доступ"
+                        !accessibilityGranted -> "● Нужен доступ"
                         !microphoneAllowed -> "● Нет микрофона"
+                        !accessibilityConnected -> "● Подключение службы"
                         isProcessing -> "● ${assistantName} думает"
                         isListening -> "● ${assistantName} слушает команды"
                         else -> "● Пауза"
@@ -925,7 +907,7 @@ private fun ClockScreen(
                     Text(
                         statusLabel,
                         color = when {
-                            !accessibilityEnabled || !microphoneAllowed -> Color(0xFFFFC37E)
+                            permissionsMissing || !accessibilityConnected -> Color(0xFFFFC37E)
                             isProcessing -> Color(0xFFEAB308)
                             isListening -> ClockTiles.Active
                             else -> Color(0xFFB7C7D8)
@@ -1034,7 +1016,7 @@ private fun ClockScreen(
                         onClick = {
                             when {
                                 !microphoneAllowed -> onRequestMic()
-                                !accessibilityEnabled -> onOpenAccessibility()
+                                !accessibilityGranted -> onOpenAccessibility()
                                 isListening -> onDisableMic()
                                 else -> onEnableMic()
                             }
@@ -1051,12 +1033,12 @@ private fun ClockScreen(
                         Modifier.weight(1f).fillMaxHeight(), ClockTiles.Alarms,
                         onClick = if (CassandraState.alarmRinging.value) onStopAlarm else onOpenSettings,
                         extra = if (CassandraState.alarmRinging.value) "Остановить" else null)
-                    DashboardStatusTile("⚙", "НАСТРОЙКИ", if (accessibilityEnabled) "⚙" else "!",
-                        if (accessibilityEnabled) "Открыть" else "Разрешить доступ",
+                    DashboardStatusTile("⚙", "НАСТРОЙКИ", if (accessibilityGranted) "⚙" else "!",
+                        if (accessibilityGranted) "Открыть" else "Разрешить доступ",
                         Modifier.weight(1f).fillMaxHeight(),
-                        if (accessibilityEnabled) ClockTiles.Settings
+                        if (accessibilityGranted) ClockTiles.Settings
                         else if (permissionBlinkOn) ClockTiles.Alert else Color(0xFF5E1425),
-                        onClick = if (accessibilityEnabled) onOpenSettings else onOpenAccessibility)
+                        onClick = if (accessibilityGranted) onOpenSettings else onOpenAccessibility)
                 }
             }
         }
@@ -1256,7 +1238,7 @@ private fun AssistantSettingsScreen(
                 onClick = {
                     if (valid) {
                         onClose(
-                            AssistantClockSettings(
+                            current.copy(
                                 name = name.trim().replace(Regex("\\s+"), " "),
                                 dayStartMinutes = dayStart,
                                 nightStartMinutes = nightStart,
@@ -1320,8 +1302,8 @@ private fun AssistantSettingsScreen(
                 )
             }
             Text(
-                "Имя сохраняется и используется как обращение для Vosk. " +
-                    "Для распознавания нового имени оно должно присутствовать в словаре модели.",
+                "Сохраните имя кнопкой «×». Произнесите имя отдельно для запуска ChatGPT. " +
+                    "Выберите имя, которое распознаёт Vosk.",
                 color = ClockTiles.Hint, fontSize = 12.sp
             )
             Row(

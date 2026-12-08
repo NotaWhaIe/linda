@@ -49,9 +49,14 @@ internal class CommandVoiceConfirmation(
 ) {
     companion object {
         private const val MODEL = "gpt-realtime-2.1-mini"
-        private const val VOICE = "marin"
+        const val VOICE = "cedar"
         private const val SAMPLE_RATE = 24_000
         private const val GREETING = "Слушаю!"
+        private const val GREETING_ASSET = "jarvis-greeting-cedar.pcm"
+        private const val GREETING_ASSET_BYTES = 60_000
+
+        fun usesJarvisGreeting(phrase: String, forChatGptHandoff: Boolean): Boolean =
+            forChatGptHandoff && phrase == GREETING
         private const val MAX_CACHED_GREETING_BYTES = SAMPLE_RATE * 2 * 15 // 15 sec PCM16 mono
         @Volatile private var greetingPcm: ByteArray? = null
         private const val IDLE_TIMEOUT_MS = 60_000L
@@ -208,25 +213,62 @@ internal class CommandVoiceConfirmation(
     private val firstAudioDeltaLogged = AtomicBoolean(false)
     @Volatile private var firstAudioDeltaAtMs = 0L
     private val firstPcmWriteLogged = AtomicBoolean(false)
-    private val cacheThisGreeting = forChatGptHandoff && phrase == GREETING
+    private val cacheThisGreeting = usesJarvisGreeting(phrase, forChatGptHandoff)
     private val pendingGreetingPcm = if (cacheThisGreeting) ByteArrayOutputStream() else null
     private var greetingTooLong = false
 
     fun start() {
-        // Only process lifetime. A new application process starts with an empty cache.
-        // Start the same AudioTrack playback path without opening a WebSocket.
-        if (cacheThisGreeting) {
+        if (!cacheThisGreeting) {
+            startNetworkPlayback()
+            return
+        }
+        playbackThread = Thread({
+            val pcm = runCatching {
+                context.assets.open(GREETING_ASSET).use { it.readBytes() }
+                    .also { require(it.size == GREETING_ASSET_BYTES) }
+            }.getOrNull()
+            if (!cancelled.get()) {
+                if (pcm == null) {
+                    fallbackFromAsset("asset_unavailable_or_invalid")
+                } else {
+                    MonitorLog.add(context, "CHATGPT_GREETING_SOURCE source=asset bytes=${pcm.size}")
+                    queueCompleteGreeting(pcm)
+                    playbackLoop(assetAttempt = true)
+                }
+            }
+        }, "JarvisPackagedGreeting").apply { start() }
+    }
+
+    private fun queueCompleteGreeting(pcm: ByteArray) {
+        receivedAudio = true
+        check(chunks.offer(pcm)) { "greeting_queue_full" }
+        serverFinished.set(true)
+    }
+
+    private fun fallbackFromAsset(reason: String) {
+        main.post {
+            if (cancelled.get() || finished.get()) return@post
+            MonitorLog.add(context, "CHATGPT_GREETING_ASSET_FALLBACK reason=$reason")
+            chunks.clear()
+            receivedAudio = false
+            errorReason = ""
+            serverFailed.set(false)
+            serverFinished.set(false)
             val pcm = greetingPcm
             if (pcm != null) {
-                MonitorLog.add(context, "CHATGPT_GREETING_CACHE_HIT bytes=${pcm.size} disk=false")
-                receivedAudio = true
-                serverFinished.set(true)
-                check(chunks.offer(pcm)) { "cached_greeting_queue_full" }
+                MonitorLog.add(context, "CHATGPT_GREETING_SOURCE source=memory bytes=${pcm.size}")
+                queueCompleteGreeting(pcm)
                 playbackThread = Thread({ playbackLoop() }, "CassandraCachedGreeting").apply { start() }
-                return
+            } else {
+                if (apiKey.isNotBlank()) {
+                    MonitorLog.add(context, "CHATGPT_GREETING_SOURCE source=network")
+                }
+                startNetworkPlayback()
             }
-            MonitorLog.add(context, "CHATGPT_GREETING_CACHE_MISS will_generate=true disk=false")
         }
+    }
+
+    private fun startNetworkPlayback() {
         if (apiKey.isBlank() || phrase.isBlank()) {
             deliver(false, "no_api_key_or_phrase")
             return
@@ -343,7 +385,7 @@ internal class CommandVoiceConfirmation(
                 "route=$route preferred=${outputName(track?.preferredDevice)}")
     }
 
-    private fun playbackLoop() {
+    private fun playbackLoop(assetAttempt: Boolean = false) {
         var track: AudioTrack? = null
         var framesWritten = 0L
         var manager: AudioManager? = null
@@ -490,6 +532,8 @@ internal class CommandVoiceConfirmation(
         } catch (e: Exception) {
             if (!cancelled.get()) fail("playback_${e.javaClass.simpleName}")
         } finally {
+            val retryAssetFailure = assetAttempt && !cancelled.get() && serverFailed.get() &&
+                framesWritten == 0L
             playbackTrack = null
             try { track?.pause() } catch (_: Exception) {}
             try { track?.flush() } catch (_: Exception) {}
@@ -515,6 +559,7 @@ internal class CommandVoiceConfirmation(
             if (!cancelled.get()) {
                 when {
                     playbackCompleted -> deliver(true, "playback_finished")
+                    retryAssetFailure -> fallbackFromAsset(errorReason.ifBlank { "playback_failed" })
                     serverFailed.get() -> deliver(false, errorReason.ifBlank { "unknown_error" })
                 }
             }

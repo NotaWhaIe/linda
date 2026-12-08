@@ -22,6 +22,13 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    // A developer can supply an ignored local file for a personal build.
+    if (!file("src/main/java/com/skycatslab/angelika/DeveloperApiKey.kt").isFile) {
+        sourceSets.named("main") {
+            kotlin.directories += "src/withoutDeveloperKey/java"
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false

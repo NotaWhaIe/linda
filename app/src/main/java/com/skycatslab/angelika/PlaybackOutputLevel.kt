@@ -42,6 +42,23 @@ class PlaybackOutputLevel(
     private var lastDiagnosticLevelLogMs = 0L
     // Route discovery is separate from speech classification. Visualizer(0)
     // is accepted only if it actually outputs non-silent waveform samples.
+    private data class OutputSample(val atMs: Long, val audible: Boolean)
+    private val commandOutput = ArrayDeque<OutputSample>()
+
+    fun commandPlaybackBlock(startMs: Long, endMs: Long): String? {
+        if (!active || !outputSignalVerified || endMs <= startMs) return "output_unverified"
+        // Include the sound path and decoder's timing error in both directions.
+        val from = startMs - 180L
+        val to = endMs + 120L
+        val observed = commandOutput.filter { it.atMs in from..to }
+        if (observed.any { it.audible }) return "playback"
+        if (observed.isEmpty() || observed.first().atMs > from + 180L ||
+            observed.last().atMs < to - 180L ||
+            observed.zipWithNext().any { (first, second) -> second.atMs - first.atMs > 260L }
+        ) return "output_gap"
+        return null
+    }
+
     private var validSignalCallbacks = 0
     private var outputSignalVerified = false
     fun isGlobalOutputVerified(): Boolean =
@@ -318,6 +335,7 @@ class PlaybackOutputLevel(
             return
         }
         active = true
+        commandOutput.clear()
         validSignalCallbacks = 0
         outputSignalVerified = false
         generation++
@@ -353,8 +371,15 @@ class PlaybackOutputLevel(
                     // 0 dBFS is full scale. -48 dBFS -> 0, -6 dBFS -> 1.
                     val db = 20.0 * log10(rms.coerceAtLeast(1.0e-6))
                     val linear = ((db + 48.0) / 42.0).coerceIn(0.0, 1.0).toFloat()
+                    val captureTime = SystemClock.elapsedRealtime()
                     main.post {
                         if (!active || current != generation) return@post
+                        if (!allowUiProbes) {
+                            commandOutput.addLast(OutputSample(captureTime, rms >= 0.012))
+                            while (commandOutput.first().atMs < captureTime - 10_000L) {
+                                commandOutput.removeFirst()
+                            }
+                        }
                         // Two meaningful frames are enough to establish that
                         // the current session is a usable playback source.
                         // The same thresholds are used by the existing on-device scanner.

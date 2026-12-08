@@ -2,9 +2,11 @@ package com.skycatslab.angelika
 
 import android.content.Context
 
+private const val DEFAULT_ASSISTANT_NAME = "Джарвис"
+
 /** Persisted screen and wake-name settings; no developer key or network access. */
 internal data class AssistantClockSettings(
-    val name: String = "Линда",
+    val name: String = DEFAULT_ASSISTANT_NAME,
     val dayStartMinutes: Int = 8 * 60,
     val nightStartMinutes: Int = 22 * 60,
     val dayBrightnessPercent: Int = 50,
@@ -16,6 +18,11 @@ internal data class AssistantClockSettings(
     val nightMediaVolumePercent: Int? = 20,
     val homeWeatherCity: String = "Бишкек"
 ) {
+    val displayName: String
+        get() = if (name.equals(DEFAULT_ASSISTANT_NAME, ignoreCase = true) ||
+            name.equals("Jarvis", ignoreCase = true)
+        ) "Jarvis" else name
+
     fun isDayAt(hour: Int, minute: Int): Boolean {
         val now = hour * 60 + minute
         return if (dayStartMinutes < nightStartMinutes) {
@@ -31,6 +38,7 @@ internal data class AssistantClockSettings(
 internal object AssistantClockSettingsStore {
     private const val PREF_FILE = "angelika_clock_settings"
     private const val KEY_NAME = "assistant_name"
+    private const val KEY_NAME_MIGRATED = "assistant_name_migrated"
     private const val KEY_DAY = "day_start_minutes"
     private const val KEY_NIGHT = "night_start_minutes"
     private const val KEY_DAY_BRIGHTNESS = "day_clock_brightness_percent"
@@ -41,15 +49,23 @@ internal object AssistantClockSettingsStore {
     private const val KEY_NIGHT_MEDIA = "night_media_volume_percent"
     private const val KEY_WEATHER_CITY = "weather_home_city"
 
+    @Synchronized
     fun load(context: Context): AssistantClockSettings {
         val prefs = context.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE)
         // Keep every user-saved value. A missing key takes the new default.
         val dayVolume = if (prefs.contains(KEY_DAY_VOLUME)) prefs.getInt(KEY_DAY_VOLUME, 90).coerceIn(0, 100) else 90
         val nightVolume = if (prefs.contains(KEY_NIGHT_VOLUME)) prefs.getInt(KEY_NIGHT_VOLUME, 20).coerceIn(0, 100) else 20
-        val storedName = prefs.getString(KEY_NAME, "Линда")?.trim()?.takeIf { it.isNotBlank() } ?: "Линда"
-        val assistantName = if (storedName.equals("Кассандра", ignoreCase = true)) "Линда" else storedName
+        val storedName = prefs.getString(KEY_NAME, DEFAULT_ASSISTANT_NAME)
+            ?.trim()?.takeIf { it.isNotBlank() } ?: DEFAULT_ASSISTANT_NAME
+        val oldDefault = storedName.equals("Линда", ignoreCase = true) ||
+            storedName.equals("Кассандра", ignoreCase = true)
+        val assistantName = if (oldDefault && !prefs.getBoolean(KEY_NAME_MIGRATED, false)) {
+            DEFAULT_ASSISTANT_NAME
+        } else {
+            storedName
+        }
         if (storedName != assistantName) {
-            prefs.edit().putString(KEY_NAME, assistantName).apply()
+            prefs.edit().putString(KEY_NAME, assistantName).putBoolean(KEY_NAME_MIGRATED, true).apply()
         }
         return AssistantClockSettings(
             name = assistantName,
@@ -65,9 +81,11 @@ internal object AssistantClockSettingsStore {
         )
     }
 
+    @Synchronized
     fun save(context: Context, value: AssistantClockSettings): Boolean {
         val editor = context.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE).edit()
             .putString(KEY_NAME, value.name.trim().replace(Regex("\\s+"), " "))
+            .putBoolean(KEY_NAME_MIGRATED, true)
             .putInt(KEY_DAY, value.dayStartMinutes.coerceIn(0, 1439))
             .putInt(KEY_NIGHT, value.nightStartMinutes.coerceIn(0, 1439))
             .putInt(KEY_DAY_BRIGHTNESS, value.dayBrightnessPercent.coerceIn(0, 100))

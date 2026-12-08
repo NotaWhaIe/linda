@@ -96,7 +96,7 @@ internal class AudioCaptureDiagnostic(private val context: Context, private val 
                 MonitorLog.add(
                     context,
                     "AUDIO_REC_$reason $signature backgroundVoiceFlag=${ChatGptBridge.backgroundSessionActive(context)} " +
-                        "NOTE=recording_activity_not_voice_session_status"
+                        "atMs=${SystemClock.elapsedRealtime()} NOTE=recording_activity_not_voice_session_status"
                 )
                 lastSignature = signature
             }

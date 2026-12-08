@@ -16,12 +16,17 @@ import android.media.ToneGenerator
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.database.ContentObserver
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
 import android.os.PowerManager
+import android.provider.Settings
 import androidx.core.content.ContextCompat
 import org.vosk.Model
 import org.vosk.android.StorageService
@@ -30,12 +35,13 @@ import kotlin.random.Random
 /**
  * Foreground microphone service. Vosk wake word is entirely local; a matched
  * wake word can start a direct OpenAI Realtime audio conversation over TLS.
- * No intermediary application server and no boot receiver.
+ * On Android 9/10 a boot start waits for the system VPN before recording.
  */
 class CassandraListeningService : Service() {
 
     companion object {
         const val ACTION_START = "com.skycatslab.angelika.START_LISTENING"
+        const val ACTION_START_AFTER_BOOT = "com.skycatslab.angelika.START_LISTENING_AFTER_BOOT"
         const val ACTION_RELOAD_ASSISTANT_NAME = "com.skycatslab.angelika.RELOAD_ASSISTANT_NAME"
         const val ACTION_SYNC_DEVICE_PROFILES = "com.skycatslab.angelika.SYNC_DEVICE_PROFILES"
         const val ACTION_STOP_ALL = "com.skycatslab.angelika.STOP_ALL"
@@ -64,6 +70,27 @@ class CassandraListeningService : Service() {
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val connectivityManager by lazy { getSystemService(ConnectivityManager::class.java) }
+    private var bootVpnCallback: ConnectivityManager.NetworkCallback? = null
+    private val accessibilityGrantObserver = object : ContentObserver(mainHandler) {
+        override fun onChange(selfChange: Boolean) {
+            if (destroyed || ExitControl.isStopped(this@CassandraListeningService)) return
+            if (!AccessibilityGate.isGranted(this@CassandraListeningService)) {
+                if (!paused) {
+                    pauseListening()
+                    resumeAfterAccessibilityGrant = true
+                    CassandraState.status.value = "Включите службу специальных возможностей"
+                    updateNotification("Требуется служба специальных возможностей")
+                    MonitorLog.add(this@CassandraListeningService, "MIC_PAUSED_ACCESSIBILITY_REVOKED")
+                }
+            } else if (resumeAfterAccessibilityGrant) {
+                resumeAfterAccessibilityGrant = false
+                paused = false
+                requestListening()
+                MonitorLog.add(this@CassandraListeningService, "MIC_RESUME_ACCESSIBILITY_REGRANTED")
+            }
+        }
+    }
     private lateinit var audioCaptureDiagnostic: AudioCaptureDiagnostic
     private var model: Model? = null
     private var wakeCapture: WakeAudioCapture? = null
@@ -71,6 +98,7 @@ class CassandraListeningService : Service() {
     private var modelLoading = false
     private var listening = false
     private var paused = false
+    private var resumeAfterAccessibilityGrant = false
     private var chatGptOwnsMicrophone = false
     private var destroyed = false
     private var realtimeClient: RealtimeSpeechClient? = null
@@ -194,7 +222,7 @@ class CassandraListeningService : Service() {
         clearClarification(reason)
         if (commandConfirmationPending) cancelCommandConfirmation()
         CassandraState.isProcessingCommand.value = false
-        CassandraState.status.value = "${AssistantClockSettingsStore.load(this).name} слушает команды"
+        CassandraState.status.value = "${AssistantClockSettingsStore.load(this).displayName} слушает команды"
         updateNotification(CassandraState.status.value)
         CassandraState.wakeVoskHypothesis.value = ""
         CassandraState.partialResult.value = ""
@@ -989,8 +1017,7 @@ class CassandraListeningService : Service() {
      * Commands already implemented locally keep their fast, non-network path.
      */
     private fun shouldPreviewMeaning(text: String, name: String): Boolean {
-        if (AssistantVoiceCommandParser.isBareName(text, name) ||
-            AssistantVoiceCommandParser.isDirectChatGptGreeting(text, name)) return false
+        if (AssistantVoiceCommandParser.isBareName(text, name)) return false
         // These commands are dispatched synchronously on the local route.
         // Avoid an expensive preview that would be cancelled at dispatch.
         val tokens = normalizedWords(text)
@@ -1057,18 +1084,6 @@ class CassandraListeningService : Service() {
         speechLastFinalMs = now
         MonitorLog.add(this, "COMMAND_ASSEMBLY_FRAGMENT text=\"${diagnosticSpeechText(phrase)}\"" +
             " elapsedMs=${now - speechStartedMs}")
-        // The exact wake greeting is an explicit exception: launch ChatGPT immediately,
-        // with no quiet-window wait or intent API call. It also works when Vosk
-        // delivers the name and the greeting as separate final fragments.
-        val immediateGreeting = speechBuffer?.toString()?.trim().orEmpty()
-        if (!AssistantVoiceCommandParser.isBareName(immediateGreeting, name) &&
-            AssistantVoiceCommandParser.isDirectChatGptGreeting(immediateGreeting, name)) {
-            resetSpeechAssembly()
-            cancelPendingNameCommand()
-            MonitorLog.add(this, "VOICE_COMMAND_CHATGPT_HELLO_IMMEDIATE text=\"${diagnosticSpeechText(immediateGreeting)}\"")
-            performRecognizedCommand(AssistantVoiceCommandParser.Action.OPEN_CHATGPT, immediateGreeting)
-            return
-        }
         // Every command follows the same acoustic pause rule, irrespective of
         // words or missing parameters. The API decides whether to CLARIFY.
         val assembledText = speechBuffer?.toString()?.trim().orEmpty()
@@ -1155,6 +1170,11 @@ class CassandraListeningService : Service() {
             stopSelf()
             return
         }
+        contentResolver.registerContentObserver(
+            Settings.Secure.getUriFor(Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES),
+            false,
+            accessibilityGrantObserver
+        )
         alarms.clear()
         alarms.addAll(AssistantAlarmStore.load(this))
         CassandraState.alarmRevision.intValue++
@@ -1218,7 +1238,10 @@ class CassandraListeningService : Service() {
                     MonitorLog.add(this, "TIMER_CANCELLED_FROM_CLOCK")
                 }
             }
-            ACTION_PAUSE -> pauseListening()
+            ACTION_PAUSE -> {
+                stopWaitingForBootVpn()
+                pauseListening()
+            }
             ACTION_RELOAD_ASSISTANT_NAME -> reloadAssistantName()
             ACTION_SYNC_DEVICE_PROFILES -> {
                 lastDeviceProfileDay = null
@@ -1238,11 +1261,45 @@ class CassandraListeningService : Service() {
                     "Эхо-защита ВКЛ: микрофон заглушается при ответе, перебивание недоступно"
                     else "Эхо-защита ВЫКЛ: микрофон открыт, перебивание доступно")
             }
+            ACTION_START_AFTER_BOOT -> waitForBootVpn()
             ACTION_START, null -> requestListening()
         }
         // Intentional: we do not silently re-create a microphone service
         // after the OS kills the whole process. Reopen the app to restart it.
         return START_NOT_STICKY
+    }
+
+    private fun waitForBootVpn() {
+        if (bootVpnCallback != null || listening) return
+        val manager = connectivityManager ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                if (bootVpnCallback !== this || destroyed ||
+                    !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN) ||
+                    !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                ) return
+
+                stopWaitingForBootVpn()
+                MonitorLog.add(this@CassandraListeningService, "BOOT_VPN_READY")
+                if (!paused && !ExitControl.isStopped(this@CassandraListeningService)) requestListening()
+            }
+        }
+        bootVpnCallback = callback
+        CassandraState.status.value = "Ожидаю подключения VPN"
+        updateNotification("Ожидаю подключения VPN")
+        MonitorLog.add(this, "BOOT_VPN_WAITING")
+        try {
+            manager.registerDefaultNetworkCallback(callback, mainHandler)
+        } catch (error: RuntimeException) {
+            bootVpnCallback = null
+            MonitorLog.add(this, "BOOT_VPN_WATCH_FAILED type=${error.javaClass.simpleName}")
+        }
+    }
+
+    private fun stopWaitingForBootVpn() {
+        val callback = bootVpnCallback ?: return
+        bootVpnCallback = null
+        connectivityManager?.unregisterNetworkCallback(callback)
     }
 
     private fun stopEverything() {
@@ -1325,7 +1382,8 @@ class CassandraListeningService : Service() {
     }
 
     private fun requestListening() {
-        if (!AccessibilityGate.isEnabled(this)) {
+        if (bootVpnCallback != null) return
+        if (!AccessibilityGate.isGranted(this)) {
             releaseRecognizer()
             CassandraState.status.value = "Включите Accessibility для ChatGPT"
             updateNotification("Требуется служба Accessibility")
@@ -1394,7 +1452,7 @@ class CassandraListeningService : Service() {
     }
 
     private fun startRecognizer() {
-        if (!AccessibilityGate.isEnabled(this)) {
+        if (!AccessibilityGate.isGranted(this)) {
             releaseRecognizer()
             CassandraState.status.value = "Accessibility выключена — Vosk остановлен"
             MonitorLog.add(this, "WAKE_BLOCKED_ACCESSIBILITY_OFF")
@@ -1479,7 +1537,7 @@ class CassandraListeningService : Service() {
             CassandraState.isListening.value = true
             CassandraState.status.value = "Слушаю · Vosk RU (полный словарь)"
             CassandraState.partialResult.value = "—"
-            updateNotification("Слушаю слово «${AssistantClockSettingsStore.load(this).name}»")
+            updateNotification("Для ChatGPT скажите «${AssistantClockSettingsStore.load(this).name}»")
         } catch (error: Exception) {
             releaseRecognizer()
             CassandraState.status.value = "Ошибка Vosk: ${error.message}"
@@ -1499,6 +1557,7 @@ class CassandraListeningService : Service() {
     }
 
     private fun pauseListening() {
+        resumeAfterAccessibilityGrant = false
         CassandraState.isProcessingCommand.value = false
         cancelPendingNameCommand()
         resetSpeechAssembly()
@@ -1624,8 +1683,13 @@ class CassandraListeningService : Service() {
             resetSpeechAssembly()
             return
         }
-        // A bare wake name enters the assembler but will be ignored after its
-        // quiet window. Only the explicit name + привет greeting opens ChatGPT.
+        if (AssistantVoiceCommandParser.isBareName(phrase, name)) {
+            resetSpeechAssembly()
+            cancelPendingNameCommand()
+            MonitorLog.add(this, "VOICE_COMMAND_CHATGPT_WAKE_WORD atMs=${SystemClock.elapsedRealtime()}")
+            performRecognizedCommand(AssistantVoiceCommandParser.Action.OPEN_CHATGPT, phrase)
+            return
+        }
         recordSpeechFragment(phrase, name)
     }
 
@@ -1649,11 +1713,7 @@ class CassandraListeningService : Service() {
                 diagnosticSpeechText(completePhrase) + "\"")
             return
         }
-        // The bare wake name does not launch ChatGPT during ASR experiments.
-        // Only an explicit exact greeting can do so without the intent API.
-        if (AssistantVoiceCommandParser.isBareName(completePhrase, name)) {
-            MonitorLog.add(this, "VOICE_COMMAND_BARE_NAME_IGNORED reason=experiment_requires_hello")
-        } else if (needsAlarmContinuation(completePhrase)) {
+        if (needsAlarmContinuation(completePhrase)) {
             pendingAlarmPrefix = completePhrase
             mainHandler.postDelayed(pendingAlarmTimeout, alarmContinuationDelayMs)
             MonitorLog.add(this, "ALARM_COMMAND_CONTINUATION_PENDING text=\"${diagnosticSpeechText(completePhrase)}\"")
@@ -1661,10 +1721,6 @@ class CassandraListeningService : Service() {
             // List enumeration and deletion use stable IDs; no API needed.
         } else if (handleStopwatchVoiceCommand(completePhrase, name)) {
             // Stopwatch runs locally, without a paid API call.
-        } else if (AssistantVoiceCommandParser.isDirectChatGptGreeting(completePhrase, name)) {
-            MonitorLog.add(this, "VOICE_COMMAND_CHATGPT_DIRECT_MATCH text=\"" +
-                diagnosticSpeechText(completePhrase) + "\"")
-            performRecognizedCommand(AssistantVoiceCommandParser.Action.OPEN_CHATGPT, completePhrase)
         } else {
             submitIntentToApi(completePhrase)
         }
@@ -2198,9 +2254,8 @@ class CassandraListeningService : Service() {
                     speakIntentMessage("Не расслышала действие для секундомера. Повтори, пожалуйста.")
                     return
                 }
-                // During the ASR experiment the ONLY ChatGPT handoff is the
-                // exact local wake greeting (handled in recordSpeechFragment).
-                // An API classification can never start a ChatGPT voice session.
+                // Only the standalone wake word handled by the local recognizer
+                // can start ChatGPT Voice.
                 if (routedAction == AssistantVoiceCommandParser.Action.OPEN_CHATGPT) {
                     MonitorLog.add(this, "INTENT_CHATGPT_AMBIGUOUS_BLOCKED text=\"${diagnosticSpeechText(phrase)}\"")
                     speakIntentMessage("Не расслышала команду. Повтори, пожалуйста.")
@@ -2302,8 +2357,11 @@ class CassandraListeningService : Service() {
         when (action) {
             AssistantVoiceCommandParser.Action.OPEN_CHATGPT -> {
                 MonitorLog.add(this, "VOICE_COMMAND_CHATGPT route=short_greeting_before_voice_click")
-                if (!AccessibilityGate.isEnabled(this)) {
+                if (!AccessibilityGate.isGranted(this)) {
                     speakIntentMessage("Для разговора с ChatGPT включи службу специальных возможностей")
+                } else if (!AccessibilityGate.isConnected(this)) {
+                    MonitorLog.add(this, "CHATGPT_LAUNCH_BLOCKED_ACCESSIBILITY_DISCONNECTED")
+                    speakIntentMessage("Служба специальных возможностей подключается. Повтори запрос.")
                 } else if (packageManager.getLaunchIntentForPackage(ChatGptUiMonitor.TARGET) == null) {
                     speakIntentMessage("Приложение ChatGPT не найдено")
                 } else {
@@ -2316,7 +2374,8 @@ class CassandraListeningService : Service() {
                     MonitorLog.add(this, "CHATGPT_GREETING_REQUESTED text=Слушаю! concurrent_launch=true")
                     speakCommandConfirmation("Слушаю!", forChatGptHandoff = true) { played, reason ->
                         if (!commandConfirmationPending || destroyed) return@speakCommandConfirmation
-                        MonitorLog.add(this, "CHATGPT_GREETING_FINISHED played=$played reason=$reason")
+                        MonitorLog.add(this, "CHATGPT_GREETING_FINISHED played=$played reason=$reason " +
+                              "atMs=${SystemClock.elapsedRealtime()}")
                         cancelCommandConfirmation()
                         // Unblock Voice even on synthesis/playback failure. Never
                         // let a network error leave ChatGPT waiting indefinitely.
@@ -2462,7 +2521,7 @@ class CassandraListeningService : Service() {
         MonitorLog.add(this, "TIMER_EXPIRED durationSeconds=$original generation=$generation")
         signalDashboardAlert("TIMER_EXPIRED")
         // Three distinct beeps on the existing media stream; no recording or
-        // global audio-mode change. Then speak through the existing marin TTS.
+        // global audio-mode change. Then speak through the command voice.
         timerAlarmBeeping = true
         acquireCpuWakeLock() // The three short tones must complete even if screen sleeps.
         timerTone = runCatching { ToneGenerator(AudioManager.STREAM_MUSIC, 90) }
@@ -2604,7 +2663,8 @@ class CassandraListeningService : Service() {
                 MonitorLog.add(this, "DEVICE_LEVEL_BRIGHTNESS_PERMISSION_LAUNCH requested=$requested " +
                     "target=${change.percent}")
                 if (!requested) {
-                    CassandraState.status.value = "Открой LindaAI и разреши изменение яркости в настройках"
+                    CassandraState.status.value =
+                        "Открой приложение «${getString(R.string.app_name)}» и разреши изменение яркости в настройках"
                     updateNotification(CassandraState.status.value)
                 }
             }
@@ -2776,7 +2836,7 @@ class CassandraListeningService : Service() {
         CassandraState.status.value = "Подтверждаю команду голосом…"
         updateNotification("Голосовое подтверждение…")
         val key = if (DeveloperApiKey.configured()) DeveloperApiKey.VALUE.trim() else ""
-        if (key.isBlank()) {
+        if (key.isBlank() && !CommandVoiceConfirmation.usesJarvisGreeting(phrase, forChatGptHandoff)) {
             afterPlayback(false, "api_key_not_configured")
             return
         }
@@ -2808,8 +2868,7 @@ class CassandraListeningService : Service() {
             }
         )
         commandVoice = voice
-        MonitorLog.add(this, "COMMAND_TTS_START model=gpt-realtime-2.1-mini voice=marin " +
-            "cache=process_only_if_chatgpt_greeting handoff=$forChatGptHandoff")
+        MonitorLog.add(this, "COMMAND_TTS_START voice=${CommandVoiceConfirmation.VOICE} handoff=$forChatGptHandoff")
         mainHandler.postDelayed(confirmationWatchdog,
             when {
                 interruptible || protectedReminder -> 90_000L
@@ -2856,10 +2915,14 @@ class CassandraListeningService : Service() {
     }
 
     private fun launchChatGptVoice() {
-        if (!AccessibilityGate.isEnabled(this)) {
+        if (!AccessibilityGate.isGranted(this)) {
             releaseRecognizer()
             CassandraState.status.value = "Accessibility выключена — ChatGPT не запускаю"
             MonitorLog.add(this, "CHATGPT_LAUNCH_BLOCKED_ACCESSIBILITY_OFF")
+            return
+        }
+        if (!AccessibilityGate.isConnected(this)) {
+            MonitorLog.add(this, "CHATGPT_LAUNCH_BLOCKED_ACCESSIBILITY_DISCONNECTED")
             return
         }
         if (destroyed || paused || chatGptOwnsMicrophone) return
@@ -2878,10 +2941,12 @@ class CassandraListeningService : Service() {
         ChatGptBridge.requestVoiceLaunch(this)
         // Show black Accessibility overlay BEFORE ChatGPT is launched so its
         // normal and loading screens are hidden too. Removed when clock returns.
-        ChatGptUiMonitor.coverForLaunch(this)
+        ChatGptUiMonitor.coverForLaunch(this) {
+            model?.takeUnless { destroyed }?.let { org.vosk.Recognizer(it, 16_000f) }
+        }
         MonitorLog.add(this, "WAKE_HANDOFF_MIC_RELEASED")
         audioCaptureDiagnostic.snapshot("WAKE_HANDOFF")
-        CassandraState.status.value = "Открываю ChatGPT Voice…"
+        CassandraState.status.value = "Открываю проект ChatGPT…"
         try {
             launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             startActivity(launchIntent)
@@ -3110,7 +3175,7 @@ class CassandraListeningService : Service() {
             Notification.Builder(this)
         }
         return builder
-            .setContentTitle(AssistantClockSettingsStore.load(this).name)
+            .setContentTitle(AssistantClockSettingsStore.load(this).displayName)
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(pendingIntent)
@@ -3124,6 +3189,8 @@ class CassandraListeningService : Service() {
     }
 
     override fun onDestroy() {
+        stopWaitingForBootVpn()
+        contentResolver.unregisterContentObserver(accessibilityGrantObserver)
         CassandraState.isProcessingCommand.value = false
         clearSingleTimer()
         stopReminderScheduler()
