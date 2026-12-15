@@ -30,6 +30,7 @@ object CassandraState {
     val wakeTriggeredPhrase = mutableStateOf("—")
     val wakeTriggerSource = mutableStateOf("—")
     val foundCount = mutableIntStateOf(0)
+    val jarvisBusy = mutableStateOf(false)
     val isListening = mutableStateOf(false)
     // UI-only: an accepted command is being processed; Vosk stays active.
     val isProcessingCommand = mutableStateOf(false)

@@ -17,6 +17,16 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.background
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
@@ -403,8 +413,27 @@ class MainActivity : ComponentActivity() {
                             "DASHBOARD_SCREEN mode=${if (idleScreen) "CLOCK" else "ACTIVE"}" +
                                 " alert=$alertEventName alertAgeMs=${if (alertEventMs > 0L) SystemClock.elapsedRealtime() - alertEventMs else -1L}")
                     }
+                    var jarvisStarting by remember { mutableStateOf(false) }
+                    LaunchedEffect(jarvisStarting) {
+                        if (jarvisStarting) {
+                            delay(1500)
+                            jarvisStarting = false
+                        }
+                    }
+                    val jarvisReady = microphoneAllowed && accessibilityGranted && accessibilityConnected &&
+                        CassandraState.isListening.value && !CassandraState.isProcessingCommand.value &&
+                        !CassandraState.jarvisBusy.value && !CassandraState.isTalking.value &&
+                        !CassandraState.alarmRinging.value
+                    val startJarvis: () -> Unit = {
+                        if (!jarvisStarting && jarvisReady) {
+                            jarvisStarting = true
+                            manualWakeAt = SystemClock.elapsedRealtime()
+                            sendServiceAction(CassandraListeningService.ACTION_JARVIS)
+                        }
+                    }
                     if (idleScreen) {
                         FloatingIdleClockScreen(
+                            onStartJarvis = if (jarvisReady) startJarvis else null,
                             clockMillis = clockMillis,
                             onShowActive = { manualWakeAt = SystemClock.elapsedRealtime() }
                         )
@@ -413,6 +442,9 @@ class MainActivity : ComponentActivity() {
                         assistantName = assistantSettings.displayName,
                         microphoneAllowed = microphoneAllowed,
                         onRequestMic = { permissionLauncher.launch(Manifest.permission.RECORD_AUDIO) },
+                        jarvisReady = jarvisReady,
+                        jarvisStarting = jarvisStarting,
+                        onStartJarvis = startJarvis,
                         onExit = { exitCompletely() },
                         onCancelTimer = { sendServiceAction(CassandraListeningService.ACTION_CANCEL_TIMER_UI) },
                         onStopAlarm = { sendServiceAction(CassandraListeningService.ACTION_STOP_RINGING_ALARM) },
@@ -822,12 +854,53 @@ private fun DashboardStatusTile(
     }
 }
 
+// Shared by the dashboard and the voice overlay.
+internal object JarvisLayout {
+    const val diameter = 90
+    const val meterWidth = 46
+    const val headerHeight = 58
+    const val footerHeight = 45
+    const val gap = 3
+}
+
+@Composable
+private fun JarvisButton(ready: Boolean, starting: Boolean, onStart: () -> Unit) {
+    val brightness = if (starting) {
+        val transition = rememberInfiniteTransition(label = "Jarvis")
+        transition.animateFloat(1f, 0.55f,
+            infiniteRepeatable(tween(320), RepeatMode.Reverse), label = "Pulse").value
+    } else 1f
+    val enabled = ready && !starting
+    val green = if (ready || starting) Color(0xFF009E60) else Color(0xFF35564C)
+    Box(
+        Modifier.size(JarvisLayout.diameter.dp).clip(CircleShape)
+            .background(green.copy(alpha = brightness))
+            .border(2.dp, Color.White.copy(alpha = 0.32f), CircleShape)
+            .semantics { contentDescription = "Запустить Джарвиса" }
+            .clickable(enabled = enabled, role = Role.Button, onClick = onStart),
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(Modifier.size(44.dp)) {
+            val u = size.minDimension / 24f
+            val ink = Color.White.copy(alpha = if (ready || starting) 1f else 0.55f)
+            drawRoundRect(ink, Offset(8.5f*u, 2*u), Size(7*u, 12*u), CornerRadius(3.5f*u))
+            drawArc(ink, 0f, 180f, false, Offset(5*u, 4*u), Size(14*u, 14*u),
+                style = Stroke(2*u, cap = StrokeCap.Round))
+            drawLine(ink, Offset(12*u, 18*u), Offset(12*u, 22*u), 2*u)
+            drawLine(ink, Offset(9*u, 22*u), Offset(15*u, 22*u), 2*u, StrokeCap.Round)
+        }
+    }
+}
+
 @Composable
 private fun ClockScreen(
     clockMillis: Long,
     assistantName: String,
     microphoneAllowed: Boolean,
     onRequestMic: () -> Unit,
+    jarvisReady: Boolean,
+    jarvisStarting: Boolean,
+    onStartJarvis: () -> Unit,
     onDisableMic: () -> Unit,
     onEnableMic: () -> Unit,
     onExit: () -> Unit,
@@ -870,14 +943,14 @@ private fun ClockScreen(
         }
     }
 
-    val gap = 3.dp  // Identical to the working overlay grid.
+    val gap = JarvisLayout.gap.dp  // Identical to the working overlay grid.
     Column(
         modifier = Modifier.fillMaxSize().background(ClockTiles.Back).padding(gap),
         verticalArrangement = Arrangement.spacedBy(gap)
     ) {
         // Full-width header: the status dot replaces the old purple Vosk tile.
         Row(
-            modifier = Modifier.fillMaxWidth().height(58.dp),
+            modifier = Modifier.fillMaxWidth().height(JarvisLayout.headerHeight.dp),
             horizontalArrangement = Arrangement.spacedBy(gap)
         ) {
             FlatTile(
@@ -931,7 +1004,7 @@ private fun ClockScreen(
             modifier = Modifier.fillMaxWidth().weight(1f),
             horizontalArrangement = Arrangement.spacedBy(gap)
         ) {
-            FlatTile(modifier = Modifier.width(46.dp).fillMaxHeight(), color = ClockTiles.Meter) {
+            FlatTile(modifier = Modifier.width(JarvisLayout.meterWidth.dp).fillMaxHeight(), color = ClockTiles.Meter) {
                 MicInputMeter(Modifier.fillMaxSize())
             }
             val context = LocalContext.current
@@ -985,65 +1058,74 @@ private fun ClockScreen(
             else if (nearestAlarm != null) "Следующий: $alarmTime" else "Следующий: —"
             val nextReminderText = if (nearestReminder != null)
                 "Следующее: $reminderTime" else "Следующее: —"
-            Column(modifier = Modifier.weight(1f).fillMaxHeight(),
-                verticalArrangement = Arrangement.spacedBy(gap)) {
-                Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(gap)) {
-                    DashboardStatusTile("◷", "ЧАСЫ", blinkingTime, date,
-                        Modifier.weight(1f).fillMaxHeight(), ClockTiles.Clock)
-                    DashboardStatusTile("⌛", "ТАЙМЕР", timerText,
-                        if (timerRemaining >= 0L) "Идёт отсчёт" else "Не запущен",
-                        Modifier.weight(1f).fillMaxHeight(), ClockTiles.Timer,
-                        onClose = if (timerRemaining >= 0L) onCancelTimer else null)
-                    DashboardStatusTile("⏱", "СЕКУНДОМЕР", stopwatchString,
-                        "Остановлен", Modifier.weight(1f).fillMaxHeight(), ClockTiles.Stopwatch,
-                        onClick = {
-                            if (stopwatchRunning) CassandraState.pauseStopwatch()
-                            else CassandraState.startStopwatch()
-                        },
-                        onClose = if (stopwatchHasValue) ({ CassandraState.resetStopwatch() }) else null,
-                        unitLabels = stopwatchLabels)
-                    DashboardStatusTile("🎙", "МИКРОФОН", if (!microphoneAllowed) "!" else if (isListening) "●" else "⊗",
-                        if (!microphoneAllowed) "Разрешить доступ" else micTitle.replace('\n', ' '),
-                        Modifier.weight(1f).fillMaxHeight(),
-                        if (!microphoneAllowed) {
-                            if (permissionBlinkOn) ClockTiles.Alert else Color(0xFF5E1425)
-                        } else if (isListening) ClockTiles.Mic else ClockTiles.Muted,
-                        primaryColor = when {
-                            isProcessing -> Color(0xFFEAB308)
-                            isListening -> Color(0xFF54E8A6)
-                            else -> Color(0xFFFF5260)
-                        },
-                        onClick = {
-                            when {
-                                !microphoneAllowed -> onRequestMic()
-                                !accessibilityGranted -> onOpenAccessibility()
-                                isListening -> onDisableMic()
-                                else -> onEnableMic()
-                            }
-                        })
+            Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
+                Column(modifier = Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.spacedBy(gap)) {
+                    Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(gap)) {
+                        DashboardStatusTile("◷", "ЧАСЫ", blinkingTime, date,
+                            Modifier.weight(1f).fillMaxHeight(), ClockTiles.Clock)
+                        DashboardStatusTile("⌛", "ТАЙМЕР", timerText,
+                            if (timerRemaining >= 0L) "Идёт отсчёт" else "Не запущен",
+                            Modifier.weight(1f).fillMaxHeight(), ClockTiles.Timer,
+                            onClose = if (timerRemaining >= 0L) onCancelTimer else null)
+                        Spacer(Modifier.width(JarvisLayout.diameter.dp + gap * 2))
+                        DashboardStatusTile("⏱", "СЕКУНДОМЕР", stopwatchString,
+                            "Остановлен", Modifier.weight(1f).fillMaxHeight(), ClockTiles.Stopwatch,
+                            onClick = {
+                                if (stopwatchRunning) CassandraState.pauseStopwatch()
+                                else CassandraState.startStopwatch()
+                            },
+                            onClose = if (stopwatchHasValue) ({ CassandraState.resetStopwatch() }) else null,
+                            unitLabels = stopwatchLabels)
+                        DashboardStatusTile("🎙", "МИКРОФОН", if (!microphoneAllowed) "!" else if (isListening) "●" else "⊗",
+                            if (!microphoneAllowed) "Разрешить доступ" else micTitle.replace('\n', ' '),
+                            Modifier.weight(1f).fillMaxHeight(),
+                            if (!microphoneAllowed) {
+                                if (permissionBlinkOn) ClockTiles.Alert else Color(0xFF5E1425)
+                            } else if (isListening) ClockTiles.Mic else ClockTiles.Muted,
+                            primaryColor = when {
+                                isProcessing -> Color(0xFFEAB308)
+                                isListening -> Color(0xFF54E8A6)
+                                else -> Color(0xFFFF5260)
+                            },
+                            onClick = {
+                                when {
+                                    !microphoneAllowed -> onRequestMic()
+                                    !accessibilityGranted -> onOpenAccessibility()
+                                    isListening -> onDisableMic()
+                                    else -> onEnableMic()
+                                }
+                            })
+                    }
+                    Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(gap)) {
+                        DashboardStatusTile("▤", "ЗАМЕТКИ", "$noteCount", "Сохранено",
+                            Modifier.weight(1f).fillMaxHeight(), ClockTiles.Notes, onClick = onOpenSettings)
+                        DashboardStatusTile("♧", "НАПОМИНАНИЯ", "${reminders.size}",
+                            nextReminderText,
+                            Modifier.weight(1f).fillMaxHeight(), ClockTiles.Reminders,
+                            onClick = onOpenSettings)
+                        Spacer(Modifier.width(JarvisLayout.diameter.dp + gap * 2))
+                        DashboardStatusTile("⏰", "БУДИЛЬНИКИ", "${alarms.size}", nextAlarmText,
+                            Modifier.weight(1f).fillMaxHeight(), ClockTiles.Alarms,
+                            onClick = if (CassandraState.alarmRinging.value) onStopAlarm else onOpenSettings,
+                            extra = if (CassandraState.alarmRinging.value) "Остановить" else null)
+                        DashboardStatusTile("⚙", "НАСТРОЙКИ", if (accessibilityGranted) "⚙" else "!",
+                            if (accessibilityGranted) "Открыть" else "Разрешить доступ",
+                            Modifier.weight(1f).fillMaxHeight(),
+                            if (accessibilityGranted) ClockTiles.Settings
+                            else if (permissionBlinkOn) ClockTiles.Alert else Color(0xFF5E1425),
+                            onClick = if (accessibilityGranted) onOpenSettings else onOpenAccessibility)
+                    }
                 }
-                Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(gap)) {
-                    DashboardStatusTile("▤", "ЗАМЕТКИ", "$noteCount", "Сохранено",
-                        Modifier.weight(1f).fillMaxHeight(), ClockTiles.Notes, onClick = onOpenSettings)
-                    DashboardStatusTile("♧", "НАПОМИНАНИЯ", "${reminders.size}",
-                        nextReminderText,
-                        Modifier.weight(1f).fillMaxHeight(), ClockTiles.Reminders,
-                        onClick = onOpenSettings)
-                    DashboardStatusTile("⏰", "БУДИЛЬНИКИ", "${alarms.size}", nextAlarmText,
-                        Modifier.weight(1f).fillMaxHeight(), ClockTiles.Alarms,
-                        onClick = if (CassandraState.alarmRinging.value) onStopAlarm else onOpenSettings,
-                        extra = if (CassandraState.alarmRinging.value) "Остановить" else null)
-                    DashboardStatusTile("⚙", "НАСТРОЙКИ", if (accessibilityGranted) "⚙" else "!",
-                        if (accessibilityGranted) "Открыть" else "Разрешить доступ",
-                        Modifier.weight(1f).fillMaxHeight(),
-                        if (accessibilityGranted) ClockTiles.Settings
-                        else if (permissionBlinkOn) ClockTiles.Alert else Color(0xFF5E1425),
-                        onClick = if (accessibilityGranted) onOpenSettings else onOpenAccessibility)
-                }
+                JarvisButton(
+                    ready = jarvisReady,
+                    starting = jarvisStarting,
+                    onStart = onStartJarvis
+                )
             }
         }
         FlatTile(
-            modifier = Modifier.fillMaxWidth().height(45.dp),
+            modifier = Modifier.fillMaxWidth().height(JarvisLayout.footerHeight.dp),
             color = ClockTiles.Header
         ) {
             Row(
@@ -1062,10 +1144,11 @@ private fun ClockScreen(
     }
 }
 
-/** OLED rest screen: ONLY the clock and date move. Tap anywhere to restore controls. */
+/** OLED rest screen: ONLY the clock and date move. The center starts Jarvis. Other taps restore controls. */
 @Composable
 private fun FloatingIdleClockScreen(
     clockMillis: Long,
+    onStartJarvis: (() -> Unit)?,
     onShowActive: () -> Unit
 ) {
     val time = remember(clockMillis / 60000L) {
@@ -1136,6 +1219,20 @@ private fun FloatingIdleClockScreen(
                 maxLines = 1,
                 softWrap = false,
                 overflow = TextOverflow.Ellipsis
+            )
+        }
+        // The touch area stays fixed as the clock moves. Include the dashboard
+        // button, which is shifted by half the meter and header/footer difference.
+        if (onStartJarvis != null) {
+            Box(
+                Modifier.align(Alignment.Center)
+                    .width((JarvisLayout.diameter + JarvisLayout.meterWidth + JarvisLayout.gap).dp)
+                    .height((JarvisLayout.diameter + JarvisLayout.headerHeight - JarvisLayout.footerHeight).dp)
+                    .semantics { contentDescription = "Запустить Джарвиса" }
+                    .clickable(
+                        interactionSource = null, indication = null,
+                        role = Role.Button, onClick = onStartJarvis
+                    )
             )
         }
     }

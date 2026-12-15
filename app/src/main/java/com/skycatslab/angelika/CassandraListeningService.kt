@@ -46,6 +46,7 @@ class CassandraListeningService : Service() {
         const val ACTION_SYNC_DEVICE_PROFILES = "com.skycatslab.angelika.SYNC_DEVICE_PROFILES"
         const val ACTION_STOP_ALL = "com.skycatslab.angelika.STOP_ALL"
         const val ACTION_PAUSE = "com.skycatslab.angelika.PAUSE_LISTENING"
+        const val ACTION_JARVIS = "com.skycatslab.angelika.JARVIS_BUTTON"
         const val ACTION_TALK = "com.skycatslab.angelika.START_REALTIME"
         const val ACTION_END_TALK = "com.skycatslab.angelika.END_REALTIME"
         const val ACTION_CHATGPT_FOREGROUND = "com.skycatslab.angelika.CHATGPT_FOREGROUND"
@@ -104,7 +105,7 @@ class CassandraListeningService : Service() {
     private var realtimeClient: RealtimeSpeechClient? = null
     private var conversationStarting = false
     private var lastConversationEvent = 0L
-    private var commandConfirmationPending = false
+    private var commandConfirmationPending by busyFlag()
     // A CLARIFY answer belongs to the preceding command, not to a new wake phrase.
     // This state is independent from commandConfirmationPending (TTS playback).
     private var clarificationOriginalPhrase: String? = null
@@ -280,13 +281,13 @@ class CassandraListeningService : Service() {
     private var chatGptLaunchInProgress = false
     // One in-flight meaning request at a time. The network never owns AudioRecord.
     private var intentClassifier: AssistantIntentClassifier? = null
-    private var intentPending = false
+    private var intentPending by busyFlag()
     private var intentGeneration = 0L
     private var lastIntentText = ""
     private var lastIntentStartedMs = 0L
     private var intentTimeout: Runnable? = null
     private var weatherClient: AssistantWeatherClient? = null
-    private var weatherPending = false
+    private var weatherPending by busyFlag()
     private var weatherGeneration = 0L
     // Timer belongs to this foreground service (not to either clock screen).
     // elapsedRealtime avoids changes to phone wall-clock/time-zone settings.
@@ -326,7 +327,7 @@ class CassandraListeningService : Service() {
     }
 
     private var timerTone: ToneGenerator? = null
-    private var timerAlarmBeeping = false
+    private var timerAlarmBeeping by busyFlag()
     private val timerToneTasks = mutableListOf<Runnable>()
     private val timerTicker = object : Runnable {
         override fun run() {
@@ -769,7 +770,7 @@ class CassandraListeningService : Service() {
     private val reminders = mutableListOf<AssistantReminderStore.Reminder>()
     private var noteAnswerCall: okhttp3.Call? = null
     private var reminderBeep: ToneGenerator? = null
-    private var reminderBeepBusy = false
+    private var reminderBeepBusy by busyFlag()
     private val reminderBeepTasks = mutableListOf<Runnable>()
     private val reminderScheduler = object : Runnable {
         override fun run() {
@@ -1156,8 +1157,17 @@ class CassandraListeningService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private fun busyFlag(): kotlin.properties.ReadWriteProperty<Any?, Boolean> =
+        kotlin.properties.Delegates.observable(false) { _, _, _ ->
+            CassandraState.jarvisBusy.value = jarvisBusy()
+        }
+
+    private fun jarvisBusy(): Boolean = commandConfirmationPending || intentPending ||
+        weatherPending || timerAlarmBeeping || reminderBeepBusy
+
     override fun onCreate() {
         super.onCreate()
+        CassandraState.jarvisBusy.value = jarvisBusy()
         CassandraState.serviceActive.value = true
         audioCaptureDiagnostic = AudioCaptureDiagnostic(this, mainHandler)
         audioCaptureDiagnostic.start()
@@ -1251,6 +1261,17 @@ class CassandraListeningService : Service() {
             ACTION_CHATGPT_FOREGROUND -> handoffToChatGpt()
             ACTION_CHATGPT_LEFT -> returnFromChatGpt()
             ACTION_CONFIRM_VOICE_ENDED -> confirmVoiceEnded()
+            ACTION_JARVIS -> {
+                if (listening && !paused && !destroyed && !chatGptOwnsMicrophone &&
+                    !chatGptLaunchInProgress && !jarvisBusy() && !CassandraState.isTalking.value &&
+                    !CassandraState.alarmRinging.value) {
+                    MonitorLog.add(this, "JARVIS_BUTTON_ACCEPTED")
+                    openProjectVoice(manual = true)
+                } else {
+                    MonitorLog.add(this, "JARVIS_BUTTON_BUSY")
+                    android.widget.Toast.makeText(this, "Помощник занят или на паузе", android.widget.Toast.LENGTH_SHORT).show()
+                }
+            }
             ACTION_TALK -> startConversation(activatedByVosk = false)
             ACTION_END_TALK -> endConversation("Разговор завершён", true)
             ACTION_TOGGLE_MIC_GUARD -> {
@@ -2356,47 +2377,8 @@ class CassandraListeningService : Service() {
         CassandraState.partialResult.value = phrase
         when (action) {
             AssistantVoiceCommandParser.Action.OPEN_CHATGPT -> {
-                MonitorLog.add(this, "VOICE_COMMAND_CHATGPT route=short_greeting_before_voice_click")
-                if (!AccessibilityGate.isGranted(this)) {
-                    speakIntentMessage("Для разговора с ChatGPT включи службу специальных возможностей")
-                } else if (!AccessibilityGate.isConnected(this)) {
-                    MonitorLog.add(this, "CHATGPT_LAUNCH_BLOCKED_ACCESSIBILITY_DISCONNECTED")
-                    speakIntentMessage("Служба специальных возможностей подключается. Повтори запрос.")
-                } else if (packageManager.getLaunchIntentForPackage(ChatGptUiMonitor.TARGET) == null) {
-                    speakIntentMessage("Приложение ChatGPT не найдено")
-                } else {
-                    // Release Vosk, begin "Слушаю!", and open ChatGPT immediately.
-                    // Only the AUTOMATIC CLICK on ChatGPT's Voice button waits
-                    // for our AudioTrack playback to finish, never the Activity.
-                    releaseRecognizer()
-                    chatGptLaunchInProgress = true
-                    ChatGptUiMonitor.holdVoiceAutostartForGreeting(this)
-                    MonitorLog.add(this, "CHATGPT_GREETING_REQUESTED text=Слушаю! concurrent_launch=true")
-                    speakCommandConfirmation("Слушаю!", forChatGptHandoff = true) { played, reason ->
-                        if (!commandConfirmationPending || destroyed) return@speakCommandConfirmation
-                        MonitorLog.add(this, "CHATGPT_GREETING_FINISHED played=$played reason=$reason " +
-                              "atMs=${SystemClock.elapsedRealtime()}")
-                        cancelCommandConfirmation()
-                        // Unblock Voice even on synthesis/playback failure. Never
-                        // let a network error leave ChatGPT waiting indefinitely.
-                        ChatGptUiMonitor.finishGreetingBeforeVoice(this, played, reason)
-                        if (!chatGptOwnsMicrophone && !chatGptLaunchInProgress && !paused) {
-                            requestListening()
-                        }
-                    }
-                    // The Activity opens in parallel with the short greeting.
-                    // Accessibility waits for finishGreetingBeforeVoice() to click.
-                    MonitorLog.add(this, "CHATGPT_LAUNCH_PARALLEL_WITH_GREETING")
-                    try {
-                        launchChatGptVoice()
-                    } finally {
-                        chatGptLaunchInProgress = false
-                        if (!chatGptOwnsMicrophone && !commandConfirmationPending && !paused) {
-                            ChatGptUiMonitor.cancelGreetingGate()
-                            requestListening()
-                        }
-                    }
-                }
+                MonitorLog.add(this, "VOICE_COMMAND_CHATGPT route=project_voice")
+                openProjectVoice(manual = false)
             }
             AssistantVoiceCommandParser.Action.DISABLE_MIC -> {
                 MonitorLog.add(this, "VOICE_COMMAND_MIC_OFF_CONFIRMATION_REQUESTED")
@@ -2795,7 +2777,6 @@ class CassandraListeningService : Service() {
     private fun speakCommandConfirmation(
         phrase: String,
         interruptible: Boolean = false,
-        forChatGptHandoff: Boolean = false,
         protectedReminder: Boolean = false,
         afterPlayback: (Boolean, String) -> Unit
     ) {
@@ -2836,7 +2817,7 @@ class CassandraListeningService : Service() {
         CassandraState.status.value = "Подтверждаю команду голосом…"
         updateNotification("Голосовое подтверждение…")
         val key = if (DeveloperApiKey.configured()) DeveloperApiKey.VALUE.trim() else ""
-        if (key.isBlank() && !CommandVoiceConfirmation.usesJarvisGreeting(phrase, forChatGptHandoff)) {
+        if (key.isBlank()) {
             afterPlayback(false, "api_key_not_configured")
             return
         }
@@ -2853,7 +2834,6 @@ class CassandraListeningService : Service() {
                     confirmationCompletion?.invoke(played, reason)
                 }
             },
-            forChatGptHandoff = forChatGptHandoff,
             onPlaybackStarted = {
                 if (commandVoice === voice && commandConfirmationPending && !destroyed) {
                     CassandraState.isProcessingCommand.value = false
@@ -2868,11 +2848,10 @@ class CassandraListeningService : Service() {
             }
         )
         commandVoice = voice
-        MonitorLog.add(this, "COMMAND_TTS_START voice=${CommandVoiceConfirmation.VOICE} handoff=$forChatGptHandoff")
+        MonitorLog.add(this, "COMMAND_TTS_START voice=${CommandVoiceConfirmation.VOICE}")
         mainHandler.postDelayed(confirmationWatchdog,
             when {
                 interruptible || protectedReminder -> 90_000L
-                forChatGptHandoff -> 11_000L
                 else -> 30_000L
             })
         try {
@@ -2912,6 +2891,29 @@ class CassandraListeningService : Service() {
             updateNotification("Микрофон выключен")
         }
         MonitorLog.add(this, "VOICE_COMMAND_MIC_OFF_FINALIZED played=$played")
+    }
+
+    private fun openProjectVoice(manual: Boolean) {
+        if (!AccessibilityGate.isGranted(this)) {
+            speakIntentMessage("Для разговора с ChatGPT включи службу специальных возможностей")
+        } else if (!AccessibilityGate.isConnected(this)) {
+            MonitorLog.add(this, "CHATGPT_LAUNCH_BLOCKED_ACCESSIBILITY_DISCONNECTED")
+            speakIntentMessage("Служба специальных возможностей подключается. Повтори запрос.")
+        } else if (packageManager.getLaunchIntentForPackage(ChatGptUiMonitor.TARGET) == null) {
+            speakIntentMessage("Приложение ChatGPT не найдено")
+        } else {
+            chatGptLaunchInProgress = true
+            try {
+                if (manual) MonitorLog.add(this, "JARVIS_TOUCH_PROJECT_LAUNCH")
+                CassandraState.isProcessingCommand.value = false
+                launchChatGptVoice()
+            } finally {
+                chatGptLaunchInProgress = false
+                if (!chatGptOwnsMicrophone && !commandConfirmationPending && !paused) {
+                    requestListening()
+                }
+            }
+        }
     }
 
     private fun launchChatGptVoice() {

@@ -17,7 +17,6 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -30,9 +29,7 @@ import kotlin.math.sqrt
  * One-shot spoken acknowledgement, using the same Realtime model/voice as our
  * existing RealtimeSpeechClient. Does NOT open AudioRecord or ChatGPT UI.
  *
- * Only the fixed ChatGPT handoff greeting is cached in process RAM after a
- * complete successful audio response; other spoken replies are never cached.
- * onFinished(true) occurs only after the device playback head consumed them.
+ * Success requires the device playback head to consume the entire reply.
  * Errors/cancellation never count as successful playback.
  */
 internal class CommandVoiceConfirmation(
@@ -43,22 +40,11 @@ internal class CommandVoiceConfirmation(
     private val onPlaybackStarted: (() -> Unit)? = null,
     // Diagnostic only: report the session ID of THIS playback track. Never pass PCM.
     private val onAudioTrackReady: ((Int) -> Unit)? = null,
-    // During official ChatGPT launch do not touch the global communication
-    // mode or speakerphone: another application is taking over the audio path.
-    private val forChatGptHandoff: Boolean = false
 ) {
     companion object {
         private const val MODEL = "gpt-realtime-2.1-mini"
         const val VOICE = "cedar"
         private const val SAMPLE_RATE = 24_000
-        private const val GREETING = "Слушаю!"
-        private const val GREETING_ASSET = "jarvis-greeting-cedar.pcm"
-        private const val GREETING_ASSET_BYTES = 60_000
-
-        fun usesJarvisGreeting(phrase: String, forChatGptHandoff: Boolean): Boolean =
-            forChatGptHandoff && phrase == GREETING
-        private const val MAX_CACHED_GREETING_BYTES = SAMPLE_RATE * 2 * 15 // 15 sec PCM16 mono
-        @Volatile private var greetingPcm: ByteArray? = null
         private const val IDLE_TIMEOUT_MS = 60_000L
         private val poolLock = Any()
         private val sharedClient = OkHttpClient.Builder()
@@ -213,62 +199,8 @@ internal class CommandVoiceConfirmation(
     private val firstAudioDeltaLogged = AtomicBoolean(false)
     @Volatile private var firstAudioDeltaAtMs = 0L
     private val firstPcmWriteLogged = AtomicBoolean(false)
-    private val cacheThisGreeting = usesJarvisGreeting(phrase, forChatGptHandoff)
-    private val pendingGreetingPcm = if (cacheThisGreeting) ByteArrayOutputStream() else null
-    private var greetingTooLong = false
 
     fun start() {
-        if (!cacheThisGreeting) {
-            startNetworkPlayback()
-            return
-        }
-        playbackThread = Thread({
-            val pcm = runCatching {
-                context.assets.open(GREETING_ASSET).use { it.readBytes() }
-                    .also { require(it.size == GREETING_ASSET_BYTES) }
-            }.getOrNull()
-            if (!cancelled.get()) {
-                if (pcm == null) {
-                    fallbackFromAsset("asset_unavailable_or_invalid")
-                } else {
-                    MonitorLog.add(context, "CHATGPT_GREETING_SOURCE source=asset bytes=${pcm.size}")
-                    queueCompleteGreeting(pcm)
-                    playbackLoop(assetAttempt = true)
-                }
-            }
-        }, "JarvisPackagedGreeting").apply { start() }
-    }
-
-    private fun queueCompleteGreeting(pcm: ByteArray) {
-        receivedAudio = true
-        check(chunks.offer(pcm)) { "greeting_queue_full" }
-        serverFinished.set(true)
-    }
-
-    private fun fallbackFromAsset(reason: String) {
-        main.post {
-            if (cancelled.get() || finished.get()) return@post
-            MonitorLog.add(context, "CHATGPT_GREETING_ASSET_FALLBACK reason=$reason")
-            chunks.clear()
-            receivedAudio = false
-            errorReason = ""
-            serverFailed.set(false)
-            serverFinished.set(false)
-            val pcm = greetingPcm
-            if (pcm != null) {
-                MonitorLog.add(context, "CHATGPT_GREETING_SOURCE source=memory bytes=${pcm.size}")
-                queueCompleteGreeting(pcm)
-                playbackThread = Thread({ playbackLoop() }, "CassandraCachedGreeting").apply { start() }
-            } else {
-                if (apiKey.isNotBlank()) {
-                    MonitorLog.add(context, "CHATGPT_GREETING_SOURCE source=network")
-                }
-                startNetworkPlayback()
-            }
-        }
-    }
-
-    private fun startNetworkPlayback() {
         if (apiKey.isBlank() || phrase.isBlank()) {
             deliver(false, "no_api_key_or_phrase")
             return
@@ -316,11 +248,6 @@ internal class CommandVoiceConfirmation(
                                 "sinceResponseSentMs=${if (responseCreateSentAtMs > 0) nowMs - responseCreateSentAtMs else -1} bytes=${pcm.size}")
                         }
                         receivedAudio = true
-                        if (cacheThisGreeting && !greetingTooLong) {
-                            val target = pendingGreetingPcm!!
-                            if (target.size() + pcm.size <= MAX_CACHED_GREETING_BYTES) target.write(pcm)
-                            else { greetingTooLong = true; target.reset() }
-                        }
                         if (!chunks.offer(pcm)) fail("playback_queue_overflow")
                     }
                 }
@@ -328,14 +255,6 @@ internal class CommandVoiceConfirmation(
                     val status = event.optJSONObject("response")?.optString("status")
                     if (status != "completed") fail("response_status_${status ?: "missing"}")
                     else {
-                        if (cacheThisGreeting && !cancelled.get() && !serverFailed.get() &&
-                            !greetingTooLong && pendingGreetingPcm!!.size() > 0) {
-                            val completePcm = pendingGreetingPcm.toByteArray()
-                            if (greetingPcm == null) {
-                                greetingPcm = completePcm
-                                MonitorLog.add(context, "CHATGPT_GREETING_CACHE_STORED bytes=${completePcm.size} disk=false")
-                            }
-                        }
                         serverFinished.set(true)
                     }
                 }
@@ -385,7 +304,7 @@ internal class CommandVoiceConfirmation(
                 "route=$route preferred=${outputName(track?.preferredDevice)}")
     }
 
-    private fun playbackLoop(assetAttempt: Boolean = false) {
+    private fun playbackLoop() {
         var track: AudioTrack? = null
         var framesWritten = 0L
         var manager: AudioManager? = null
@@ -406,15 +325,11 @@ internal class CommandVoiceConfirmation(
             manager = am
             previousMode = am.mode
             previousSpeakerphone = am.isSpeakerphoneOn
-            audioStateSaved = !forChatGptHandoff
+            audioStateSaved = true
             logAudioState("BEFORE", am)
-            if (!forChatGptHandoff) {
-                am.mode = AudioManager.MODE_IN_COMMUNICATION
-            }
+            am.mode = AudioManager.MODE_IN_COMMUNICATION
             val wired = wiredOutput(am)
-            if (!forChatGptHandoff) {
-                am.isSpeakerphoneOn = wired == null
-            }
+            am.isSpeakerphoneOn = wired == null
             val targetOutput = wired ?: am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
                 .firstOrNull { it.isSink && it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
             val buffer = AudioTrack.getMinBufferSize(
@@ -422,8 +337,7 @@ internal class CommandVoiceConfirmation(
             require(buffer > 0) { "audio_track_min_buffer" }
             track = AudioTrack.Builder()
                 .setAudioAttributes(AudioAttributes.Builder()
-                    .setUsage(if (forChatGptHandoff) AudioAttributes.USAGE_MEDIA
-                        else AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build())
                 .setAudioFormat(AudioFormat.Builder()
@@ -452,9 +366,8 @@ internal class CommandVoiceConfirmation(
             }
             val accepted = if (targetOutput != null) track.setPreferredDevice(targetOutput) else false
             track.setVolume(1f)
-            MonitorLog.add(context, "COMMAND_TTS_AUDIO_TARGET device=${outputName(targetOutput)} " +
-                "accepted=$accepted usage=${if (forChatGptHandoff) "MEDIA" else "VOICE_COMMUNICATION"} " +
-                "localVolume=1.0 wired=${wired != null} handoff=$forChatGptHandoff")
+            MonitorLog.add(context, "COMMAND_TTS_AUDIO_TARGET device=" + outputName(targetOutput) +
+                " accepted=$accepted usage=VOICE_COMMUNICATION localVolume=1.0 wired=" + (wired != null))
             track.play()
             logAudioState("PLAY_START", am, track)
             while (!cancelled.get() && !serverFailed.get()) {
@@ -532,8 +445,6 @@ internal class CommandVoiceConfirmation(
         } catch (e: Exception) {
             if (!cancelled.get()) fail("playback_${e.javaClass.simpleName}")
         } finally {
-            val retryAssetFailure = assetAttempt && !cancelled.get() && serverFailed.get() &&
-                framesWritten == 0L
             playbackTrack = null
             try { track?.pause() } catch (_: Exception) {}
             try { track?.flush() } catch (_: Exception) {}
@@ -559,7 +470,6 @@ internal class CommandVoiceConfirmation(
             if (!cancelled.get()) {
                 when {
                     playbackCompleted -> deliver(true, "playback_finished")
-                    retryAssetFailure -> fallbackFromAsset(errorReason.ifBlank { "playback_failed" })
                     serverFailed.get() -> deliver(false, errorReason.ifBlank { "unknown_error" })
                 }
             }
