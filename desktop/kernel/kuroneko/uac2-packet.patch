@@ -1,0 +1,13 @@
+--- a/drivers/usb/gadget/function/f_uac2.c
++++ b/drivers/usb/gadget/function/f_uac2.c
+@@ -847,8 +847,9 @@
+ 		ssize = uac2_opts->c_ssize;
+ 	}
+ 
++	/* Windows UAC2 needs one spare audio frame (Linux 0560c9c552c1). */
+ 	max_packet_size = num_channels(chmask) * ssize *
+-		DIV_ROUND_UP(srate, factor / (1 << (ep_desc->bInterval - 1)));
++		(DIV_ROUND_UP(srate, factor / (1 << (ep_desc->bInterval - 1))) + 1);
+ 	ep_desc->wMaxPacketSize = cpu_to_le16(min_t(u16, max_packet_size,
+ 				le16_to_cpu(ep_desc->wMaxPacketSize)));
+ }

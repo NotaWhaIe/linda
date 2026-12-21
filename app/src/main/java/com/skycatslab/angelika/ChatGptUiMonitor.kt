@@ -55,19 +55,34 @@ class ChatGptUiMonitor : AccessibilityService() {
     private var autoEndPending = false
     private var probeScheduled = false
     private var coverView: View? = null
-    private val coverTimeout = Runnable { removeProbeCover("safety_timeout") }
+    private val coverTimeout = Runnable { returnFromProbe() }
+
+    // Keep the microphone reserved on an inconclusive probe. Only change the screen.
+    private fun returnFromProbe() {
+        if (coverView == null || waitingForClockResume) return
+        val pkg = rootInActiveWindow?.packageName?.toString()
+        if (otherApp(pkg)) return removeProbeCover("probe_background")
+        mainHandler.removeCallbacks(coverTimeout)
+        mainHandler.postDelayed(coverTimeout, 1000)
+        if (ChatGptBridge.probeRequested(this) || ChatGptBridge.endRequested(this)) return
+        if (MainActivity.canShowUsbPreview()) return removeProbeCover("clock_focused")
+        if (pkg == TARGET && screenAvailable()) retryClockReturn()
+    }
+
+    private fun otherApp(pkg: String?) = !pkg.isNullOrBlank() && pkg != TARGET && pkg != packageName &&
+        pkg != "com.android.systemui" && pkg != "android" && !pkg.contains("inputmethod") &&
+        !pkg.contains("keyboard") && pkg != "com.samsung.android.honeyboard" &&
+        !pkg.contains("permissioncontroller") && !pkg.contains("packageinstaller")
 
     private fun showProbeCover(reason: String = "probe") {
         // A native ChatGPT handoff must never resurrect the old Please wait screen.
         if (ExitControl.isStopped(this) || coverView != null) return
         try {
-            // Separate overlay opacity from text opacity: the background is
-            // almost black, but the status label stays fully readable.
             val view = FrameLayout(this).apply {
-                setBackgroundColor(Color.argb(242, 0, 0, 0))
+                setBackgroundColor(Color.rgb(6, 12, 20))
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
                 addView(TextView(this@ChatGptUiMonitor).apply {
-                    text = "Please wait…"
+                    text = "Проверяю разговор…"
                     setTextColor(Color.WHITE)
                     textSize = 22f
                     gravity = Gravity.CENTER
@@ -82,8 +97,6 @@ class ChatGptUiMonitor : AccessibilityService() {
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT
             ).apply { gravity = Gravity.TOP or Gravity.START }
@@ -91,7 +104,7 @@ class ChatGptUiMonitor : AccessibilityService() {
             coverView = view
             mainHandler.removeCallbacks(coverTimeout)
             mainHandler.postDelayed(coverTimeout, 20_000L)
-            MonitorLog.add(this, "VOICE_PROBE_COVER_SHOW alpha=0.95 reason=$reason")
+            MonitorLog.add(this, "VOICE_PROBE_COVER_SHOW opaque=true reason=$reason")
         } catch (e: Exception) {
             MonitorLog.add(this, "VOICE_PROBE_COVER_FAILED reason=${e.javaClass.simpleName}")
         }
@@ -284,8 +297,6 @@ class ChatGptUiMonitor : AccessibilityService() {
     private val colorClock = Color.rgb(15, 76, 109)
     private val colorSession = Color.rgb(45, 35, 76)
     private val colorMeter = Color.rgb(17, 42, 59)
-    private val colorMicOn = Color.rgb(32, 78, 111)
-    private val colorMicOff = Color.rgb(104, 72, 35)
     private val colorEnd = Color.rgb(215, 39, 57)
     private val colorNative = Color.rgb(27, 82, 110)
     private val colorStatusWaiting = Color.rgb(255, 205, 64) // Yellow: connecting / finishing
@@ -294,7 +305,7 @@ class ChatGptUiMonitor : AccessibilityService() {
     private var overlayClock: TextView? = null
     private var overlaySession: TextView? = null
     private var overlayStatus: TextView? = null
-    private var overlayMicButton: Button? = null
+    private var photos: JarvisPhotos? = null
     private var endCaption: TextView? = null
 
     private fun endBackground(color: Int) = GradientDrawable().apply {
@@ -307,6 +318,7 @@ class ChatGptUiMonitor : AccessibilityService() {
         val caption = endCaption ?: return
         val remaining = overlayOutputLevel?.remainingNoRedTimeoutMs()
         caption.text = when {
+            nativeEnd -> "Открыть\nуведомления"
             endButtonPending -> "Завершаю…"
             remaining != null && remaining < 30_000L ->
                 "Завершить\nАвто через " + ((remaining + 999L) / 1000L) + " с"
@@ -315,10 +327,13 @@ class ChatGptUiMonitor : AccessibilityService() {
     }
 
     private var knownMicMuted: Boolean? = null
-    private var micChangePending = false
-    private var micChangeDesired = false
-    private var micChangeAt = 0L
+    private var voiceVolume: JarvisVolume? = null
 
+    private fun updateVoiceVolume(direction: Int? = null): Boolean {
+        if (!voiceObserved || !confirmedInCurrentLaunch || activeVoiceSince == 0L ||
+            nativeEnd || endButtonPending || leavingVoice || waitingForClockResume) return false
+        return voiceVolume?.update(SystemClock.elapsedRealtime() - activeVoiceSince, direction) == true
+    }
     private val overlayClockUpdater = object : Runnable {
         override fun run() {
             val clock = overlayClock ?: return
@@ -341,6 +356,8 @@ class ChatGptUiMonitor : AccessibilityService() {
             val seconds = durationSec % 60L
             textView.text = String.format(Locale.US, "%02d:%02d:%02d", hours, minutes, seconds)
             updateEndTileCountdown()
+            updateVoiceVolume()
+            maintainVoiceScreen()
             mainHandler.postDelayed(this, 1000L)
         }
     }
@@ -371,26 +388,20 @@ class ChatGptUiMonitor : AccessibilityService() {
         }
     }
 
-    private fun refreshMicTile() {
-        val button = overlayMicButton ?: return
-        button.isEnabled = voiceObserved && !endButtonPending && !micChangePending
-        button.text = when {
-            !voiceObserved -> "🎙\nМикрофон\nожидание"
-            micChangePending -> "🎙\nПереключаю…"
-            knownMicMuted == true -> "🎙\nВключить\nмикрофон"
-            knownMicMuted == false -> "🎙\nВыключить\nмикрофон"
-            else -> "🎙\nМикрофон\nпроверка"
-        }
-        button.background = flatTile(if (knownMicMuted == true) colorMicOff else colorMicOn)
+    private fun refreshVoicePanel() {
+        photos?.refresh()
         overlayStatus?.apply {
+            isEnabled = voiceObserved && !endButtonPending && !nativeEnd
             text = when {
+                nativeEnd -> "Завершите вызов в уведомлении"
                 !voiceObserved -> "● Идёт подключение"
                 endButtonPending -> "● Завершение"
+                reviewingPhoto -> "Снимок не отправлен"
                 knownMicMuted == true -> "● Микрофон выключен"
                 else -> "● ${AssistantClockSettingsStore.load(this@ChatGptUiMonitor).displayName} ведёт диалог"
             }
             setTextColor(when {
-                !voiceObserved || endButtonPending -> colorStatusWaiting
+                !voiceObserved || endButtonPending || reviewingPhoto || nativeEnd -> colorStatusWaiting
                 knownMicMuted == true -> colorStatusMicOff
                 else -> colorStatusActive
             })
@@ -420,62 +431,6 @@ class ChatGptUiMonitor : AccessibilityService() {
         }
     }
 
-    private fun makeTileButton(textLabel: String, color: Int): Button = Button(this).apply {
-        text = textLabel
-        textSize = 17f
-        setTextColor(Color.WHITE)
-        gravity = Gravity.CENTER
-        setAllCaps(false)
-        includeFontPadding = false
-        setPadding(dp(3), dp(3), dp(3), dp(3))
-        background = flatTile(color)
-        setOnTouchListener(directTouchClick())
-    }
-
-    private fun requestMicToggle() {
-        if (!voiceObserved || endButtonPending || micChangePending) return
-        // Keep the UI honest: the state will only change when the real ChatGPT
-        // button with its current Russian contentDescription is observed.
-        val root = timedAccessibility("mic.rootInActiveWindow") { rootInActiveWindow }
-        if (root?.packageName?.toString() != TARGET) {
-            MonitorLog.add(this, "VOICE_MIC_CLICK failure=no_chatgpt_root")
-            return
-        }
-        val controls = controlsIn(root, forceDiscovery = true)
-        val target = controls.mic
-        val observedMuted = controls.muted
-        if (target == null || observedMuted == null) {
-            knownMicMuted = null
-            refreshMicTile()
-            MonitorLog.add(this, "VOICE_MIC_CLICK failure=control_not_found cached_lookup=true")
-            return
-        }
-        var clickable = target
-        repeat(4) { if (clickable?.isClickable == false) clickable = clickable?.parent }
-        micChangeDesired = !observedMuted
-        micChangePending = true
-        micChangeAt = SystemClock.elapsedRealtime()
-        knownMicMuted = observedMuted
-        refreshMicTile()
-        val clicked = clickable?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true
-        MonitorLog.add(this, "VOICE_MIC_CLICK success=$clicked requestedMuted=$micChangeDesired")
-        if (!clicked) {
-            micChangePending = false
-            refreshMicTile()
-            return
-        }
-        // Read back the real UI, not just the ACTION_CLICK return value.
-        mainHandler.postDelayed({ if (voiceObserved && micChangePending) detectVoiceState() }, 350L)
-        mainHandler.postDelayed({ if (voiceObserved && micChangePending) detectVoiceState() }, 1800L)
-        mainHandler.postDelayed({
-            if (micChangePending && SystemClock.elapsedRealtime() - micChangeAt >= 2900L) {
-                micChangePending = false
-                MonitorLog.add(this, "VOICE_MIC_CONFIRM_TIMEOUT")
-                refreshMicTile()
-            }
-        }, 3100L)
-    }
-
     /**
      * Explicit handoff to the normal ChatGPT app (e.g. to edit its settings).
      * This is NOT an End Voice request and must never navigate to our clock.
@@ -489,13 +444,10 @@ class ChatGptUiMonitor : AccessibilityService() {
         // Set the exit gate FIRST. Delayed Accessibility callbacks (including
         // automatic voice-end detection) must not reopen MainActivity.
         ExitControl.setStopped(this, true)
-        cancelClockReturn("native_chatgpt_handoff")
-        returnToClockRequested = false
         waitingForClockResume = false
         leavingVoice = false
         autoEndPending = false
         explicitEndClicked = false
-        micChangePending = false
         probeScheduled = false
         ChatGptBridge.clearProbe(this)
         ChatGptBridge.clearEndRequest(this)
@@ -537,24 +489,28 @@ class ChatGptUiMonitor : AccessibilityService() {
     }
 
     /** Reuse the existing 60s speech-inactivity check without bringing ChatGPT forward. */
-    private fun requestOverlayNoRedTimeout() {
-        if (ExitControl.isStopped(this) || !chatGptForeground || !voiceObserved ||
+    private fun requestOverlayNoRedTimeout() = requestOverlayProbe("NO_RED_TIMEOUT")
+
+    private fun requestOverlayProbe(reason: String) {
+        if (!managedCall() || !voiceObserved || endButtonPending || nativeEnd || pcRecovery ||
+            photos?.sending == true || controlPending ||
             !confirmedInCurrentLaunch || ChatGptBridge.endRequested(this) ||
             waitingForClockResume) {
             MonitorLog.add(this, "VOICE_TIMEOUT_OVERLAY_SKIPPED state_not_active")
             return
         }
-        if (!ChatGptBridge.requestProbe(this, "NO_RED_TIMEOUT")) {
+        if (!ChatGptBridge.requestProbe(this, reason)) {
             MonitorLog.add(this, "VOICE_TIMEOUT_OVERLAY_SKIPPED probe_pending_or_unverified")
             return
         }
-        MonitorLog.add(this, "VOICE_TIMEOUT_OVERLAY_PROBE_REQUESTED")
-        // detectVoiceState() already performs two UI checks and invokes the
-        // existing verified End-button path only when Voice is still active.
-        mainHandler.post {
-            if (!ExitControl.isStopped(this) && chatGptForeground &&
-                ChatGptBridge.probeRequested(this)) detectVoiceState()
+        MonitorLog.add(this, "VOICE_OVERLAY_PROBE_REQUESTED reason=$reason")
+        if (!openVoiceControls()) {
+            ChatGptBridge.clearProbe(this)
+            return
         }
+        mainHandler.postDelayed({
+            if (managedCall() && ChatGptBridge.probeRequested(this)) detectVoiceState()
+        }, 650L)
     }
 
     private val overlayMeterUpdater = object : Runnable {
@@ -762,8 +718,369 @@ class ChatGptUiMonitor : AccessibilityService() {
             "thread=${Thread.currentThread().name}")
     }
 
-    private fun showVoiceEndOverlay() {
+    private val pcEnd = UsbVoiceEnd()
+    private var notificationEnd: android.app.PendingIntent? = null
+    private var awaitingCallSince = 0L
+    private var notificationWatch = false
+    private var stopRetries = 0
+    private var interruptedPhoto = false
+    private val stopWatchingCall = Runnable { watchCallNotification(false) }
+
+    // Subscribe only around our Start click. Do not retain notification text or extras.
+    private fun watchCallNotification(enable: Boolean) {
+        mainHandler.removeCallbacks(stopWatchingCall)
+        if (!enable && !notificationWatch) return
+        awaitingCallSince = if (enable) SystemClock.uptimeMillis() else 0L
+        if (enable) {
+            notificationWatch = true
+            stopRetries = 0
+        }
+        val mask = AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED
+        val applied = runCatching {
+            val info = checkNotNull(serviceInfo)
+            info.eventTypes = if (enable) info.eventTypes or mask else info.eventTypes and mask.inv()
+            serviceInfo = info
+            (checkNotNull(serviceInfo).eventTypes and mask != 0) == enable
+        }.getOrDefault(false)
+        if (enable) mainHandler.postDelayed(stopWatchingCall, 8000)
+        else if (applied) notificationWatch = false
+        else if (stopRetries++ < 2) mainHandler.postDelayed(stopWatchingCall, 250)
+        else MonitorLog.add(this, "VOICE_CALL_ACTION unsubscribe_failed")
+    }
+
+    private fun rememberCallAction(event: AccessibilityEvent) {
+        if (awaitingCallSince == 0L || event.eventTime < awaitingCallSince ||
+            SystemClock.uptimeMillis() - awaitingCallSince !in 0L..8000L ||
+            event.packageName?.toString() != TARGET ||
+            (projectLaunch?.acceptedButton == null && !confirmedInCurrentLaunch)) return
+        val call = event.parcelableData as? android.app.Notification ?: return
+        val actions = call.actions?.toList().orEmpty()
+        val owned = actions.all { it.actionIntent?.creatorPackage == TARGET }
+        val valid = currentVoiceNotification(call.category, call.channelId,
+            call.flags and android.app.Notification.FLAG_ONGOING_EVENT != 0,
+            owned, actions.map { it.title.toString().trim() })
+        MonitorLog.add(this, "VOICE_CALL_ACTION verified=$valid actions=${actions.size} owned=$owned")
+        if (!valid) return
+        notificationEnd = actions.single { it.title.toString().trim() == "Завершить" }.actionIntent
+        watchCallNotification(false)
+    }
+
+    private fun photoYieldsToPc(): Boolean {
+        if (!pcEnd.isNew(KernelWebcam.liveMicKey()) || ExitControl.micPaused(this)) return false
+        mainHandler.removeCallbacks(checkPc)
+        mainHandler.postAtFrontOfQueue(checkPc)
+        return true
+    }
+    private var showTilesForPc = false
+    private var transfer: UsbVoiceTransfer? = null
+    // After an uncertain click only a manual action may end the conversation.
+    private var recoveryRequest: UsbVoiceTransfer? = null
+    private val pcRecovery get() = recoveryRequest != null
+    private var releaseBarrier: ChatGptVoiceEndCapture? = null
+    private var attenuation: VoiceAttenuation? = null
+    private var panelEnd = false
+    private var nativeEnd = false
+    private var reviewingPhoto = false
+    private var inactiveWindow: Int? = null
+
+    // Cancel only our picker and draft workflow. Never send, clear or navigate a ChatGPT draft.
+    private fun preemptPhoto() {
+        controlPending = false
+        leavingVoice = false
+        interruptedPhoto = interruptedPhoto || reviewingPhoto || photos?.sending == true
+        if (photos?.sending == true) photos?.cancelForEnd()
+    }
+
+    private fun reportUnsentPhoto() {
+        if (!managedCall() || endButtonPending || !screenAvailable() || nativeEnd) return
+        val root = rootInActiveWindow ?: return
+        if (root.packageName?.toString() != TARGET || root.windowId != voiceWindowId) return
+        reviewingPhoto = true
+        refreshVoicePanel()
+        MonitorLog.add(this, "PHOTO_UNSENT overlay_kept=true")
+    }
+
+    private fun requireNotificationEnd(reason: String) {
+        if (waitingForClockResume || !managedCall()) return
+        nativeEnd = true
+        reviewingPhoto = false
+        panelEnd = false
+        inactiveWindow = null
+        mainHandler.removeCallbacks(pollPanelEnd)
+        cancelPcEnd()
+        recoveryRequest = null
+        endButtonPending = false
+        explicitEndClicked = false
+        spokenEndPending = false
+        autoEndPending = false
+        ChatGptBridge.clearEndRequest(this)
+        ChatGptBridge.clearProbe(this)
+        removeProbeCover("end_requires_user")
+        releaseBarrier = voiceEndCapture ?: releaseBarrier
+        stopVoiceEndCapture()
+        stopOverlayOutputMeter()
+        voiceVolume?.stopBoost()
+        photos?.cancelForEnd()
+        waitingTile?.visibility = View.GONE
+        activeTilePanel?.visibility = View.VISIBLE
+        voiceEndButton?.apply {
+            text = "↓"
+            contentDescription = "Открыть уведомления"
+            background = endBackground(colorEnd)
+            isEnabled = true
+        }
+        updateEndTileCountdown()
+        refreshVoicePanel()
+        val pkg = rootInActiveWindow?.packageName?.toString()
+        if (screenAvailable() && pkg == packageName) openVoiceControls()
+        MonitorLog.add(this, "VOICE_END_NATIVE reason=$reason")
+    }
+
+    // Keep Linda visible and wait for confirmation. Never retry an uncertain click.
+    private fun observeNativeEnd() {
+        if (!managedCall() || !screenAvailable() || recordingPresent() != false ||
+            releaseBarrier?.released == false) {
+            inactiveWindow = null
+            return
+        }
+        val root = rootInActiveWindow
+        if (root?.packageName?.toString() != TARGET) {
+            inactiveWindow = null
+            return
+        }
+        val controls = controlsIn(root, forceDiscovery = true)
+        if (!inactive(controls) || !root.refresh()) {
+            inactiveWindow = null
+            return
+        }
+        if (inactiveWindow == root.windowId) finishVerifiedVoiceSession("NATIVE_END_CONFIRMED")
+        else inactiveWindow = root.windowId
+    }
+
+    private fun inactive(c: VoiceControls) = voiceInactive(c.complete,
+        c.start?.isVisibleToUser == true && c.start.isEnabled, c.end != null, c.mic != null,
+        recordingPresent(), releaseBarrier?.released != false)
+
+    private val pollPanelEnd = object : Runnable {
+        override fun run() {
+            if (!panelEnd || waitingForClockResume || !managedCall()) return
+            val root = rootInActiveWindow
+            val same = root?.packageName?.toString() == TARGET && root.windowId == voiceWindowId
+            val controls = if (same && screenAvailable() &&
+                (!explicitEndClicked || recordingPresent() == false))
+                controlsIn(checkNotNull(root), forceDiscovery = true) else null
+            if (controls != null && inactive(controls) && root?.refresh() == true) {
+                if (inactiveWindow == root.windowId) {
+                    if (explicitEndClicked && screenAvailable()) {
+                        controls.projectUp?.let { runCatching { it.performAction(AccessibilityNodeInfo.ACTION_CLICK) } }
+                    }
+                    finishVerifiedVoiceSession(if (spokenEndPending) "VOICE_COMMAND" else "USER_BUTTON")
+                    return
+                }
+                inactiveWindow = root.windowId
+            } else inactiveWindow = null
+            val target = if (!explicitEndClicked && controls?.start == null && controls != null)
+                verifiedEndTarget(controls) else null
+            val step = exitStep(SystemClock.elapsedRealtime() - endTapAt, explicitEndClicked,
+                true, screenAvailable() && managedCall(), target != null)
+            when (step) {
+                ExitStep.CLICK -> {
+                    if (rootInActiveWindow?.windowId != voiceWindowId) return requireNotificationEnd("window_changed")
+                    val clicked = runCatching { target?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true }
+                        .getOrDefault(false)
+                    MonitorLog.add(this@ChatGptUiMonitor, "VOICE_END_CLICK success=$clicked manual=true")
+                    if (!clicked) return requireNotificationEnd("manual_click_failed")
+                    explicitEndClicked = true
+                }
+                ExitStep.SHOW_CHAT, ExitStep.CANCEL -> return requireNotificationEnd("manual_unverified")
+                ExitStep.WAIT -> if (!explicitEndClicked && controls != null && controls.start == null &&
+                    controls.end == null && interruptedPhoto) endPhotoCall(null)
+            }
+            mainHandler.postDelayed(this, if (explicitEndClicked) 250L else 180L)
+        }
+    }
+
+    private fun cancelPcEnd() {
+        mainHandler.removeCallbacks(verifyPcEnd)
+        attenuation?.close()
+        attenuation = null
+        transfer = null
+    }
+
+    private fun screenAvailable() =
+        getSystemService(android.os.PowerManager::class.java)?.isInteractive == true &&
+            getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked == false
+
+    private fun pcEndTarget(root: AccessibilityNodeInfo): VoiceControls? {
+        if (root.packageName?.toString() != TARGET || root.windowId != voiceWindowId) return null
+        val controls = controlsIn(root)
+        val end = controls.end ?: return null
+        val mic = controls.mic ?: return null
+        if (controls.start != null || !end.isVisibleToUser || !mic.isVisibleToUser ||
+            end.windowId != voiceWindowId || mic.windowId != voiceWindowId) return null
+        return controls
+    }
+
+    private fun verifiedEndTarget(c: VoiceControls): AccessibilityNodeInfo? = runCatching {
+        val end = c.end ?: return null
+        val mic = c.mic ?: return null
+        fun matches(node: AccessibilityNodeInfo, kind: String) =
+            node.refresh() && node.packageName?.toString() == TARGET && node.windowId == voiceWindowId &&
+                node.isVisibleToUser && node.isEnabled && controlKind(node.contentDescription?.toString()) == kind
+        if (!matches(mic, "mic") || !matches(end, "end")) return null
+        val target = clickableProjectControl(end) ?: return null
+        if (target == clickableProjectControl(mic) || target.packageName?.toString() != TARGET ||
+            target.windowId != voiceWindowId) return null
+        target
+    }.getOrNull()
+
+    // The automatic path never sets the persisted manual End flag. The click is
+    // issued on this same UI turn, before camera teardown or redraw of the panel.
+    private fun clickForPc(t: UsbVoiceTransfer, controls: VoiceControls) {
+        val target = verifiedEndTarget(controls)
+        if (target == null || !managedCall() || !screenAvailable() || ExitControl.micPaused(this) ||
+            SystemClock.elapsedRealtime() - endTapAt !in 0..2000 ||
+            !t.claimClick(KernelWebcam.liveMicKey(), activeVoiceSince, target.windowId,
+                target.isEnabled && target.isVisibleToUser && target.isClickable)) {
+            if (KernelWebcam.liveMicKey() != t.key) restoreEndButtonForRetry("pc_cancelled")
+            else requireNotificationEnd("pc_target_changed")
+            return
+        }
+        attenuation = VoiceAttenuation(this).also { it.start() }
+        val clicked = runCatching { target.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
+        MonitorLog.add(this, "VOICE_END_CLICK success=$clicked pc=true")
+        if (!clicked) {
+            requireNotificationEnd("pc_click_failed")
+            return
+        }
+        explicitEndClicked = true
+        voiceEndCapture?.stop()
+        refreshVoicePanel()
+        updateEndTileCountdown()
+    }
+
+    // An attachment can replace both Voice buttons. Use ChatGPT's own End action once.
+    // A draft can hide both voice controls. Only use this launch's verified End action.
+    private fun endPhotoCall(t: UsbVoiceTransfer?) {
+        val action = notificationEnd ?: return
+        if (t == null && (!panelEnd || !endButtonPending || nativeEnd)) return
+        if (!interruptedPhoto || explicitEndClicked || t !== transfer || t?.verifying == true || !managedCall() ||
+            !confirmedInCurrentLaunch || !screenAvailable() || ExitControl.micPaused(this) ||
+            recordingPresent() != true || action.creatorPackage != TARGET) return
+        val root = rootInActiveWindow ?: return
+        if (root.packageName?.toString() != TARGET || root.windowId != voiceWindowId ||
+            SystemClock.elapsedRealtime() - endTapAt !in 0..2000 ||
+            (t != null && !t.claimClick(KernelWebcam.liveMicKey(), activeVoiceSince, root.windowId, true))) return
+        notificationEnd = null
+        val sent = runCatching { action.send() }.isSuccess
+        MonitorLog.add(this, "VOICE_END_NOTIFICATION success=$sent pc=${t != null}")
+        if (!sent) return requireNotificationEnd("notification_failed")
+        explicitEndClicked = true
+        voiceEndCapture?.stop()
+        refreshVoicePanel()
+    }
+
+    // Only the user's End button may retry after an interrupted or ambiguous click.
+    // Do not store a delayed click or bypass either recording check on this path.
+    private fun retryPcManually(t: UsbVoiceTransfer) {
+        val root = rootInActiveWindow ?: return
+        if (!managedCall() || !screenAvailable() || root.packageName?.toString() != TARGET ||
+            !t.beginManualCheck(activeVoiceSince, root.windowId)) return
+        transfer = t
+        showTilesForPc = true
+        endButtonPending = true
+        endTapAt = SystemClock.elapsedRealtime()
+        voiceEndButton?.isEnabled = false
+        explicitEndClicked = true
+        val controls = pcEndTarget(root)
+        if (controls != null) {
+            val target = verifiedEndTarget(controls)
+            if (target != null && screenAvailable()) {
+                runCatching { target.performAction(AccessibilityNodeInfo.ACTION_CLICK) }
+            }
+        }
+        refreshVoicePanel()
+        mainHandler.postDelayed(verifyPcEnd, 65L)
+    }
+
+    private fun recordingPresent(): Boolean? = runCatching {
+        getSystemService(AudioManager::class.java).activeRecordingConfigurations.any {
+            it.clientAudioSource == android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION
+        }
+    }.getOrNull()
+
+    // Poll recording metadata before reading a changing tree. Avoid re-entering
+    // Accessibility from every animation event. Never use silence as proof of End.
+    private val verifyPcEnd = object : Runnable {
+        override fun run() {
+            val t = transfer ?: return
+            if (!endButtonPending || waitingForClockResume) return
+            val target = if (!t.verifying && screenAvailable()) rootInActiveWindow?.let(::pcEndTarget) else null
+            when (exitStep(SystemClock.elapsedRealtime() - endTapAt, t.verifying,
+                KernelWebcam.liveMicKey() == t.key && !ExitControl.micPaused(this@ChatGptUiMonitor),
+                managedCall() && screenAvailable() && activeVoiceSince == t.call, target != null)) {
+                ExitStep.CANCEL -> return restoreEndButtonForRetry("pc_cancelled")
+                ExitStep.SHOW_CHAT -> return requireNotificationEnd("pc_unverified")
+                ExitStep.CLICK -> clickForPc(t, checkNotNull(target))
+                ExitStep.WAIT -> if (!t.verifying && interruptedPhoto) endPhotoCall(t)
+            }
+            if (transfer !== t) return
+            if (t.verifying && releaseBarrier?.released != false && recordingPresent() == false) {
+                val root = rootInActiveWindow
+                if (root?.packageName?.toString() == TARGET && root.windowId == t.window) {
+                    val c = controlsIn(root, forceDiscovery = true)
+                    if (t.finished(c.start?.isVisibleToUser == true && c.start.isEnabled,
+                            c.mic != null, c.complete, c.end != null, c.projectUp != null,
+                            recordingPresent(), releaseBarrier?.released != false) &&
+                        screenAvailable() && managedCall() && root.refresh()) {
+                        MonitorLog.add(this@ChatGptUiMonitor,
+                            "VOICE_END_UI_CONFIRMED clicked=true sinceTapMs=${SystemClock.elapsedRealtime() - endTapAt}")
+                        c.projectUp?.let { runCatching { it.performAction(AccessibilityNodeInfo.ACTION_CLICK) } }
+                        finishVerifiedVoiceSession("USB")
+                        return
+                    }
+                }
+            }
+            if (transfer === t) mainHandler.postDelayed(this, if (t.verifying) 65L else 100L)
+        }
+    }
+    private val checkPc = object : Runnable {
+        override fun run() {
+            if (voiceEndOverlay == null || waitingForClockResume || endButtonPending || pcRecovery || nativeEnd) return
+            val key = KernelWebcam.liveMicKey()
+            val button = voiceEndButton
+            if (pcEnd.isNew(key) && button != null && (reviewingPhoto || button.isShown) && button.isEnabled &&
+                managedCall() && isStableVoiceWithoutPendingCommand() && !leavingVoice &&
+                !ExitControl.micPaused(this@ChatGptUiMonitor) &&
+                key != null && screenAvailable()) {
+                val root = rootInActiveWindow
+                val linda = MainActivity.canShowUsbPreview() && root?.packageName?.toString() == packageName
+                val picker = photos?.activePicker(root) == true
+                val chat = root?.packageName?.toString() == TARGET
+                if ((linda || chat || picker) && pcEnd.take(key, KernelWebcam.liveMicKey())) {
+                    MonitorLog.add(this@ChatGptUiMonitor, "USB_REQUEST_END_VOICE")
+                    val t = UsbVoiceTransfer(key, activeVoiceSince, voiceWindowId)
+                    releaseBarrier = voiceEndCapture
+                    transfer = t
+                    showTilesForPc = true
+                    endButtonPending = true
+                    endTapAt = SystemClock.elapsedRealtime()
+                    button.isEnabled = false
+                    preemptPhoto()
+                    val target = if (chat) rootInActiveWindow?.let(::pcEndTarget) else null
+                    if (target != null) clickForPc(t, target)
+                    else if (linda && !openVoiceControls()) requireNotificationEnd("pc_open_failed")
+                    if (transfer === t) mainHandler.postDelayed(verifyPcEnd, 65L)
+                    return
+                }
+            }
+            mainHandler.postDelayed(this, 100L)
+        }
+    }
+
+    private fun showVoiceEndOverlay(volumeSession: VoiceVolumeSession = VoiceVolumeSession()) {
         if (voiceEndOverlay != null || ExitControl.isStopped(this)) return
+        showTilesForPc = false
         try {
             val button = android.widget.Button(this).apply {
                 text = "✕"
@@ -818,11 +1135,20 @@ class ChatGptUiMonitor : AccessibilityService() {
                     traceOverlayTouch("CLICK_ENTER sinceDownMs=${SystemClock.uptimeMillis() - overlayTouchDownAt} " +
                         "pending=$endButtonPending")
                     if (endButtonPending) return@setOnClickListener
+                    if (nativeEnd) {
+                        performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
+                        return@setOnClickListener
+                    }
+                    recoveryRequest?.let {
+                        retryPcManually(it)
+                        return@setOnClickListener
+                    }
                     endButtonPending = true
                     endTapAt = SystemClock.elapsedRealtime()
+                    preemptPhoto()
                     overlayDrawLogged = false
                     isEnabled = false
-                    refreshMicTile()
+                    refreshVoicePanel()
                     background = endBackground(Color.DKGRAY)
                     text = "…"
                     updateEndTileCountdown()
@@ -853,6 +1179,17 @@ class ChatGptUiMonitor : AccessibilityService() {
                     ChatGptBridge.clearProbe(this@ChatGptUiMonitor)
                     probeScheduled = false
                     manualInactiveVerificationPending = false
+                if (managedCall() && confirmedInCurrentLaunch) {
+                    panelEnd = true
+                    inactiveWindow = null
+                    explicitEndClicked = false
+                    releaseBarrier = voiceEndCapture
+                    voiceEndCapture?.stop()
+                    if (rootInActiveWindow?.packageName?.toString() == packageName && screenAvailable())
+                        openVoiceControls()
+                    mainHandler.post(pollPanelEnd)
+                    return@setOnClickListener
+                }
                     ChatGptBridge.requestEnd(this@ChatGptUiMonitor)
                     MonitorLog.add(this@ChatGptUiMonitor, "END_REQUEST_POSTED sinceTapMs=${SystemClock.elapsedRealtime() - endTapAt}")
                     val currentTap = endTapAt
@@ -880,19 +1217,27 @@ class ChatGptUiMonitor : AccessibilityService() {
                 setPadding(gap, gap, gap, gap)
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
             }
-            val header = FrameLayout(this).apply { background = flatTile(colorHeader) }
-            val brand = TextView(this).apply {
-                text = AssistantClockSettingsStore.load(this@ChatGptUiMonitor).displayName
-                setTextColor(Color.WHITE)
-                textSize = if (landscape) 27f else 22f
-                setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            val header = LinearLayout(this).apply {
+                background = flatTile(colorHeader)
                 gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(13), 0, dp(13), 0)
             }
-            header.addView(brand, FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                Gravity.START or Gravity.CENTER_VERTICAL
-            ).apply { leftMargin = dp(16) })
+            fun headerField(value: String, size: Int, weight: Float, color: Int) =
+                TextView(this).apply {
+                    text = value
+                    setTextColor(color)
+                    maxLines = 1
+                    gravity = Gravity.CENTER_VERTICAL
+                    setAutoSizeTextTypeUniformWithConfiguration(9, size, 1, TypedValue.COMPLEX_UNIT_SP)
+                    header.addView(this, LinearLayout.LayoutParams(0, -1, weight))
+                }
+            val name = AssistantClockSettingsStore.load(this).displayName
+            headerField(name, 27, 1.2f, Color.WHITE).setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            val clock = headerField("00:00", 23, 1f, Color.WHITE)
+            clock.typeface = Typeface.MONOSPACE
+            val volumeHeader = if (landscape) headerField("Разговор", 15, 0.9f, Color.rgb(167, 202, 223)) else null
+            val session = headerField("00:00:00", 20, 1.3f, Color.rgb(177, 229, 255))
+            session.typeface = Typeface.MONOSPACE
             val status = TextView(this).apply {
                 textSize = if (landscape) 15f else 11f
                 setTextColor(colorStatusWaiting)
@@ -900,11 +1245,8 @@ class ChatGptUiMonitor : AccessibilityService() {
                 text = "● Идёт подключение"
                 maxLines = 1
             }
-            header.addView(status, FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                Gravity.END or Gravity.CENTER_VERTICAL
-            ).apply { rightMargin = dp(13) })
+            status.setAutoSizeTextTypeUniformWithConfiguration(9, 15, 1, TypedValue.COMPLEX_UNIT_SP)
+            header.addView(status, LinearLayout.LayoutParams(0, -1, 2.2f))
             overlayStatus = status
             panel.addView(header, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(JarvisLayout.headerHeight)
@@ -916,102 +1258,21 @@ class ChatGptUiMonitor : AccessibilityService() {
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.CENTER
             ))
-            // Clock and elapsed time share the left tile.
-            val clockTile = FrameLayout(this).apply { background = flatTile(colorClock) }
-            val clockLabel = TextView(this).apply {
-                text = "ВРЕМЯ"
-                textSize = 12f
-                setTextColor(Color.rgb(187, 217, 237))
+            val tasks = TodoistPanel(this).apply { background = flatTile(colorClock) }
+            val cameraButton = android.widget.ImageButton(this).apply {
+                setImageResource(R.drawable.ic_jarvis_camera)
+                scaleType = android.widget.ImageView.ScaleType.CENTER_INSIDE
+                setPadding(dp(13), dp(13), dp(13), dp(13))
+                setOnTouchListener(directTouchClick())
+                setOnClickListener { withVoiceControls { photos?.capture() } }
             }
-            clockTile.addView(clockLabel, FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP or Gravity.START
-            ).apply { topMargin = dp(11); leftMargin = dp(14) })
-            val clockAndDuration = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
+            val cameraLabel = TextView(this).apply {
                 gravity = Gravity.CENTER
-                setPadding(0, dp(25), 0, dp(12))
-            }
-            val clock = object : TextView(this) {
-                override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-                    super.onSizeChanged(w, h, oldw, oldh)
-                    if (w <= 0 || h <= 0) return
-                    // Text area itself occupies 80% of the clock tile.
-                    // Fit the widest HH:mm (monospace) to that actual area,
-                    // rather than relying on an arbitrary sp size/autosize cap.
-                    val sample = "88:88"
-                    val probeSizePx = 100f
-                    val original = paint.textSize
-                    paint.textSize = probeSizePx
-                    val sampleWidth = paint.measureText(sample)
-                    val metrics = paint.fontMetrics
-                    val sampleHeight = metrics.descent - metrics.ascent
-                    paint.textSize = original
-                    if (sampleWidth > 0f && sampleHeight > 0f) {
-                        val byWidth = probeSizePx * w.toFloat() * 0.99f / sampleWidth
-                        val byHeight = probeSizePx * h.toFloat() * 0.86f / sampleHeight
-                        setTextSize(TypedValue.COMPLEX_UNIT_PX, minOf(byWidth, byHeight))
-                    }
-                }
-            }.apply {
                 setTextColor(Color.WHITE)
-                typeface = Typeface.MONOSPACE
-                gravity = Gravity.CENTER
-                includeFontPadding = false
-                maxLines = 1
-                isClickable = false
-                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                setAutoSizeTextTypeUniformWithConfiguration(10, 15, 1, TypedValue.COMPLEX_UNIT_SP)
+                maxLines = 2
             }
-            // Reserve ten percent of the clock tile at each side.
-            // The time itself receives the central 80%, independently of the
-            // narrower action buttons and of changes in screen orientation.
-            val clockWidthRow = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            clockWidthRow.addView(View(this), LinearLayout.LayoutParams(0,
-                LinearLayout.LayoutParams.MATCH_PARENT, 1f))
-            clockWidthRow.addView(clock, LinearLayout.LayoutParams(0,
-                LinearLayout.LayoutParams.MATCH_PARENT, 8f))
-            clockWidthRow.addView(View(this), LinearLayout.LayoutParams(0,
-                LinearLayout.LayoutParams.MATCH_PARENT, 1f))
-            clockAndDuration.addView(clockWidthRow, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
-            ))
-            val session = TextView(this).apply {
-                text = "00:00:00"
-                textSize = if (landscape) 28f else 23f
-                setAutoSizeTextTypeUniformWithConfiguration(16, 32, 1, TypedValue.COMPLEX_UNIT_SP)
-                setTextColor(Color.rgb(212, 231, 245))
-                typeface = Typeface.MONOSPACE
-                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                includeFontPadding = false
-                maxLines = 1
-            }
-            val sessionLabel = TextView(this).apply {
-                text = "Время разговора"
-                textSize = if (landscape) 18f else 15f
-                setTextColor(Color.rgb(212, 231, 245))
-                gravity = Gravity.CENTER
-                includeFontPadding = false
-                maxLines = 1
-                setAutoSizeTextTypeUniformWithConfiguration(11, 18, 1,
-                    TypedValue.COMPLEX_UNIT_SP)
-            }
-            clockAndDuration.addView(sessionLabel, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(if (landscape) 27 else 22)
-            ))
-            clockAndDuration.addView(session, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(if (landscape) 44 else 38)
-            ))
-            clockTile.addView(clockAndDuration, FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
-            ))
-            val micButton = makeTileButton("🎙\nМикрофон\nожидание", colorMicOn).apply {
-                setOnClickListener { requestMicToggle() }
-            }
+            val preview = FrontPreview(this)
             // Hide all actions until Voice is confirmed.
             val contentRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -1021,35 +1282,54 @@ class ChatGptUiMonitor : AccessibilityService() {
                 LinearLayout.LayoutParams.MATCH_PARENT
             ).apply { rightMargin = gap })
 
-            // Match the dashboard by reserving the transcript height below the button.
-            val center = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER_HORIZONTAL
-            }
+            val slot = View(this)
             val diameter = dp(JarvisLayout.diameter)
-            center.addView(View(this), LinearLayout.LayoutParams(1, 0, 1f))
-            center.addView(button, LinearLayout.LayoutParams(diameter, diameter))
             val caption = TextView(this).apply {
                 gravity = Gravity.CENTER
                 setTextColor(Color.WHITE)
                 maxLines = 2
                 setAutoSizeTextTypeUniformWithConfiguration(10, 15, 1, TypedValue.COMPLEX_UNIT_SP)
             }
-            center.addView(caption, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(JarvisLayout.footerHeight) + gap
-            ))
-            center.addView(View(this), LinearLayout.LayoutParams(1, 0, 1f))
+            // The accessibility overlay can have different insets from the activity.
+            val center = object : FrameLayout(this) {
+                override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+                    val origin = IntArray(2)
+                    getLocationOnScreen(origin)
+                    val anchor = JarvisLayout.microphone
+                    val buttonSize = minOf(diameter, width, height / 2)
+                    val radius = buttonSize / 2
+                    val cx = ((anchor?.x ?: (origin[0] + width / 2)) - origin[0])
+                        .coerceIn(radius, width - buttonSize + radius)
+                    fun place(view: View, x: Int, y: Int, w: Int, h: Int) {
+                        view.measure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY),
+                            MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY))
+                        view.layout(x, y, x + w, y + h)
+                    }
+                    fun action(control: View, label: View, top: Int, bottom: Int) {
+                        val space = (bottom - top).coerceAtLeast(0)
+                        val text = minOf(dp(30), space / 3)
+                        val size = minOf(buttonSize, space - text)
+                        val y = top + (space - size - text) / 2
+                        place(control, cx - size / 2, y, size, size)
+                        place(label, 0, y + size, width, text)
+                    }
+                    val split = height / 2
+                    action(cameraButton, cameraLabel, 0, (split - gap / 2).coerceAtLeast(0))
+                    action(button, caption, split + gap / 2, height)
+                }
+            }
+            listOf(cameraButton, cameraLabel, button, caption).forEach { center.addView(it) }
             val right = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
-                addView(clockTile, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
-                addView(center, LinearLayout.LayoutParams(diameter + 4 * gap,
+                addView(tasks, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+                addView(center, LinearLayout.LayoutParams(diameter + 4 * gap + dp(24),
                     LinearLayout.LayoutParams.MATCH_PARENT))
-                addView(micButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+                addView(slot, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
             }
             val wait = FrameLayout(this).apply {
                 background = flatTile(colorHeader)
                 addView(TextView(this@ChatGptUiMonitor).apply {
-                    text = "Please wait"
+                    text = "Подключение…"
                     textSize = if (landscape) 34f else 29f
                     setTextColor(Color.WHITE)
                     setTypeface(Typeface.DEFAULT, Typeface.NORMAL)
@@ -1085,13 +1365,45 @@ class ChatGptUiMonitor : AccessibilityService() {
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT
             ).apply { gravity = Gravity.TOP or Gravity.START }
-            (getSystemService(Context.WINDOW_SERVICE) as WindowManager).addView(panel, params)
-            voiceEndOverlay = panel
+            val host = FrameLayout(this)
+            host.addView(panel)
+            host.addView(preview)
+            val volume = JarvisVolume(host, volumeHeader, volumeSession)
+            var expanded = false
+            fun positionPreview() {
+                val rect = Rect(0, 0, slot.width, slot.height)
+                host.offsetDescendantRectToMyCoords(slot, rect)
+                preview.layoutParams = FrameLayout.LayoutParams(
+                    if (expanded) host.width else rect.width(),
+                    if (expanded) host.height else rect.height()
+                ).apply {
+                    if (!expanded) { leftMargin = rect.left; topMargin = rect.top }
+                }
+            }
+            slot.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> positionPreview() }
+            preview.setOnClickListener { expanded = !expanded; positionPreview() }
+            preview.visibility = View.GONE
+            (getSystemService(Context.WINDOW_SERVICE) as WindowManager).addView(host, params)
+            voiceEndOverlay = host
+            voiceVolume = volume
             waitingTile = wait
             activeTilePanel = right
             voiceEndButton = button
+            if (KernelWebcam.paired) {
+                mainHandler.removeCallbacks(checkPc)
+                mainHandler.post(checkPc)
+            }
             endCaption = caption
-            overlayMicButton = micButton
+            photos = JarvisPhotos(this, preview, {
+                voiceObserved && !endButtonPending && !nativeEnd && !waitingForClockResume &&
+                    !ExitControl.isStopped(this) && screenAvailable() &&
+                    (!confirmedInCurrentLaunch || ChatGptBridge.verifiedBackgroundSession(this))
+            }, ::photoYieldsToPc, ::reportUnsentPhoto) { enabled, action ->
+                cameraButton.isEnabled = enabled && !reviewingPhoto && !nativeEnd
+                cameraButton.contentDescription = action
+                cameraButton.background = endBackground(if (cameraButton.isEnabled) Color.rgb(11, 126, 87) else Color.DKGRAY)
+                cameraLabel.text = action
+            }
             overlayOutputMeter = meter
             overlayClock = clock
             overlaySession = session
@@ -1099,16 +1411,27 @@ class ChatGptUiMonitor : AccessibilityService() {
             endButtonPending = false
             updateEndTileCountdown()
             waitingForClockResume = false
-            refreshMicTile()
+            refreshVoicePanel()
             if (voiceObserved) startOverlayOutputMeter()
             startUiWatchdog()
-            MonitorLog.add(this, "VOICE_END_OVERLAY_SHOWN phase=pre_chatgpt_launch_or_active tiles=clock_mic_end")
+            MonitorLog.add(this, "VOICE_END_OVERLAY_SHOWN phase=pre_chatgpt_launch_or_active tiles=tasks_camera_end_preview")
         } catch (e: Exception) {
             MonitorLog.add(this, "VOICE_END_OVERLAY_FAILED ${e.javaClass.simpleName}: ${e.message}")
         }
     }
 
     private fun removeVoiceEndOverlay(reason: String) {
+        watchCallNotification(false)
+        notificationEnd = null
+        interruptedPhoto = false
+        reviewingPhoto = false
+        panelEnd = false
+        mainHandler.removeCallbacks(pollPanelEnd)
+        cancelPcEnd()
+        voiceVolume?.stopBoost()
+        voiceVolume = null
+        controlPending = false
+        endRecognizerFactory = null
         stopVoiceEndCapture()
         hideRestoreNotification()
         val overlay = voiceEndOverlay
@@ -1120,13 +1443,16 @@ class ChatGptUiMonitor : AccessibilityService() {
         stopOverlayClock()
         stopOverlayOutputMeter()
         overlayOutputMeter = null
-        overlayMicButton = null
+        photos?.dispose()
+        photos = null
         waitingTile = null
         activeTilePanel = null
+        mainHandler.removeCallbacks(checkPc)
         voiceEndOverlay = null
         voiceEndButton = null
         endCaption = null
         endButtonPending = false
+        showTilesForPc = false
         manualInactiveVerificationPending = false
         runCatching { (getSystemService(Context.WINDOW_SERVICE) as WindowManager).removeViewImmediate(overlay) }
         MonitorLog.add(this, "VOICE_END_OVERLAY_HIDDEN reason=$reason")
@@ -1192,9 +1518,11 @@ class ChatGptUiMonitor : AccessibilityService() {
 
     private class ProjectVoiceLaunch(
         val deadlineMs: Long,
+        val standby: UsbStandby.Window?,
         val createEndRecognizer: () -> org.vosk.Recognizer?
     ) {
         var rowOpened = false
+        var dispatched = false
         var returningFromProjectChat = false
         var buttonLogged = false
         val pacing = VoiceLaunchPacing()
@@ -1213,7 +1541,9 @@ class ChatGptUiMonitor : AccessibilityService() {
     private val projectLaunchScan = Runnable {
         projectScanDueAt = Long.MAX_VALUE
         val launch = projectLaunch ?: return@Runnable
+        if (!launch.dispatched) return@Runnable
         if (ExitControl.isStopped(this)) return@Runnable
+        if (cancelForPc(launch)) return@Runnable
         if (ChatGptBridge.endRequested(this) || ChatGptBridge.probeRequested(this)) {
             detectVoiceState()
         } else if (SystemClock.elapsedRealtime() < launch.deadlineMs &&
@@ -1262,7 +1592,38 @@ class ChatGptUiMonitor : AccessibilityService() {
         mainHandler.removeCallbacks(projectLaunchScan)
     }
 
-    private fun startVoiceLaunchTimeout(createEndRecognizer: () -> org.vosk.Recognizer?) {
+    // Voice can be recording behind an old draft even though End and Mic are missing.
+    private fun retainUnconfirmedLaunch(reason: String): Boolean {
+        val launch = projectLaunch ?: return false
+        if (!watchUnconfirmedLaunch(launch.acceptedButton != null, recordingPresent())) return false
+        ChatGptBridge.setBackgroundSession(this, true)
+        ChatGptBridge.clearVoiceRequest(this)
+        clearProjectLaunch()
+        endRecognizerFactory = launch.createEndRecognizer
+        requireNotificationEnd(reason)
+        return true
+    }
+
+    // Once Start was accepted only verified Voice shutdown may release the microphone.
+    private fun cancelForPc(launch: ProjectVoiceLaunch): Boolean {
+        if (KernelWebcam.mayLaunch(launch.standby)) return false
+        launch.retryBlocked = true
+        if (launch.acceptedButton != null) return false
+        MonitorLog.add(this, "USB_NAME_CANCELLED_BEFORE_START")
+        returnFromLaunch(launch, timeout = false)
+        return true
+    }
+
+    private fun startVoiceLaunchTimeout(standby: UsbStandby.Window?, createEndRecognizer: () -> org.vosk.Recognizer?) {
+        watchCallNotification(false)
+        notificationEnd = null
+        interruptedPhoto = false
+        nativeEnd = false
+        panelEnd = false
+        inactiveWindow = null
+        recoveryRequest = null
+        releaseBarrier = null
+        pcEnd.begin(standby?.let { it.epoch to 0 } ?: KernelWebcam.micBaseline())
         stopVoiceEndCapture()
         spokenEndPending = false
         clearProjectLaunch()
@@ -1273,13 +1634,11 @@ class ChatGptUiMonitor : AccessibilityService() {
         activeVoiceSince = 0L
         leavingVoice = false
         knownMicMuted = null
-        micChangePending = false
         ignoreVoiceAfterProjectTimeout = false
         val generation = voiceLaunchTimeoutGeneration.incrementAndGet()
         val startedAt = SystemClock.elapsedRealtime()
-        val launch = ProjectVoiceLaunch(startedAt + voiceLaunchTimeoutMs, createEndRecognizer)
+        val launch = ProjectVoiceLaunch(startedAt + voiceLaunchTimeoutMs, standby, createEndRecognizer)
         projectLaunch = launch
-        scheduleProjectLaunchScan(launch.pacing.minScanIntervalMs)
         MonitorLog.add(this, "VOICE_LAUNCH_TIMEOUT_ARMED timeoutMs=$voiceLaunchTimeoutMs generation=$generation")
         returnHandler.postDelayed({
             mainHandler.post {
@@ -1288,99 +1647,130 @@ class ChatGptUiMonitor : AccessibilityService() {
                     confirmedInCurrentLaunch || ChatGptBridge.backgroundSessionActive(this)) return@post
                 MonitorLog.add(this, "VOICE_LAUNCH_TIMEOUT elapsedMs=${SystemClock.elapsedRealtime() - startedAt} " +
                     "chatGptForeground=$chatGptForeground voiceObserved=$voiceObserved")
-                ChatGptBridge.clearVoiceRequest(this)
-                ChatGptBridge.setBackgroundSession(this, false)
-                clearProjectLaunch()
-                ignoreVoiceAfterProjectTimeout = true
-                waitingForClockResume = true
-                endTapAt = SystemClock.elapsedRealtime()
-                voiceObserved = false
-                knownMicMuted = null
-                MainActivity.showActiveAfterFailedVoiceLaunch()
-                Toast.makeText(this, if (launch.buttonLogged) {
-                    "Не удалось запустить голос в проекте"
-                } else {
-                    "Не удалось открыть «$VOICE_PROJECT»"
-                }, Toast.LENGTH_LONG).show()
-                try {
-                    startActivity(Intent(this, MainActivity::class.java).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                            Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                    })
-                    MonitorLog.add(this, "VOICE_LAUNCH_TIMEOUT_RETURN_DISPATCHED")
-                    mainHandler.postDelayed({
-                        if (generation == voiceLaunchTimeoutGeneration.get() && waitingForClockResume) {
-                            waitingForClockResume = false
-                            removeVoiceEndOverlay("voice_launch_timeout_fallback")
-                            removeProbeCover("voice_launch_timeout_fallback")
-                            sendMicCommand(CassandraListeningService.ACTION_CONFIRM_VOICE_ENDED)
-                            MonitorLog.add(this, "VOICE_LAUNCH_TIMEOUT_RESUME_FALLBACK")
-                        }
-                    }, 2200L)
-                } catch (e: Exception) {
-                    waitingForClockResume = false
-                    removeVoiceEndOverlay("voice_launch_timeout_navigation_failed")
-                    removeProbeCover("voice_launch_timeout_navigation_failed")
-                    sendMicCommand(CassandraListeningService.ACTION_CONFIRM_VOICE_ENDED)
-                    MonitorLog.add(this, "VOICE_LAUNCH_TIMEOUT_RETURN_FAILED ${e.javaClass.simpleName}")
-                }
+                if (retainUnconfirmedLaunch("launch_timeout")) return@post
+                returnFromLaunch(launch, timeout = true)
             }
         }, voiceLaunchTimeoutMs)
     }
-    @Volatile private var clockReturnScheduled = false
-    private var clockReturnAttempts = 0
-    private var activeVoiceSince = 0L
-    @Volatile private var returnToClockRequested = false
-    private val sessionGeneration = java.util.concurrent.atomic.AtomicInteger(0)
-    private var returnRunnable: Runnable? = null
 
-    private fun cancelClockReturn(reason: String) {
-        returnRunnable?.let { returnHandler.removeCallbacks(it) }
-        returnRunnable = null
-        if (clockReturnScheduled) MonitorLog.add(this, "CLOCK_RETURN_CANCEL reason=$reason")
-        clockReturnScheduled = false
-        clockReturnAttempts = 0
-        sessionGeneration.incrementAndGet()
+    private fun returnFromLaunch(launch: ProjectVoiceLaunch, timeout: Boolean) {
+        val generation = voiceLaunchTimeoutGeneration.get()
+        ChatGptBridge.clearVoiceRequest(this)
+        ChatGptBridge.setBackgroundSession(this, false)
+        clearProjectLaunch()
+        ignoreVoiceAfterProjectTimeout = true
+        waitingForClockResume = true
+        endTapAt = SystemClock.elapsedRealtime()
+        voiceObserved = false
+        knownMicMuted = null
+        MainActivity.showActiveAfterFailedVoiceLaunch()
+        if (timeout) Toast.makeText(this, if (launch.buttonLogged) {
+            "Не удалось запустить голос в проекте"
+        } else {
+            "Не удалось открыть «$VOICE_PROJECT»"
+        }, Toast.LENGTH_LONG).show()
+        try {
+            startActivity(Intent(this, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            })
+            MonitorLog.add(this, "VOICE_LAUNCH_RETURN_DISPATCHED")
+            mainHandler.postDelayed({
+                if (generation == voiceLaunchTimeoutGeneration.get() && waitingForClockResume)
+                    retryClockReturn()
+            }, 2200L)
+        } catch (e: Exception) {
+            retryClockReturn()
+            MonitorLog.add(this, "VOICE_LAUNCH_RETURN_FAILED ${e.javaClass.simpleName}")
+        }
+    }
+    private var activeVoiceSince = 0L
+    private var nextReturnAt = 0L
+    private var missingAudioSince = 0L
+    private var nextCheckAt = 0L
+    private var controlPending = false
+
+    private fun managedCall() = voiceEndOverlay != null && !waitingForClockResume &&
+        !ExitControl.isStopped(this) && ChatGptBridge.verifiedBackgroundSession(this)
+
+    // The overlay stays attached while Android switches between the two activities.
+    // Only Linda-initiated calls may move the user's task to the front.
+    private fun maintainVoiceScreen() {
+        if (nativeEnd) return observeNativeEnd()
+        if (reviewingPhoto) {
+            if (!endButtonPending && managedCall() && screenAvailable()) {
+                val root = rootInActiveWindow
+                if (root?.packageName?.toString() == TARGET) {
+                    if (root.windowId != voiceWindowId) {
+                        requireNotificationEnd("review_window_changed")
+                        return
+                    }
+                    if (pcEndTarget(root)?.let(::verifiedEndTarget) != null) {
+                        reviewingPhoto = false
+                        refreshVoicePanel()
+                    } else if (recordingPresent() == false) observeNativeEnd()
+                }
+            }
+            return
+        }
+        if (!managedCall() || !isStableVoiceWithoutPendingCommand() || endButtonPending || pcRecovery ||
+            controlPending || photos?.sending == true || leavingVoice) return
+        val now = SystemClock.elapsedRealtime()
+        if (!MainActivity.clockInForeground() && !KernelWebcam.signedLinkLive()) {
+            if (now < nextReturnAt || now - activeVoiceSince < 1500L ||
+                rootInActiveWindow?.packageName?.toString() != TARGET) return
+            nextReturnAt = now + 2500L
+            runCatching {
+                startActivity(Intent(this, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                })
+                MonitorLog.add(this, "VOICE_LINDA_FOREGROUND_REQUESTED")
+            }.onFailure { MonitorLog.add(this, "VOICE_LINDA_RETURN_FAILED ${it.javaClass.simpleName}") }
+            return
+        }
+        // A missing recording is only a reason to check the UI, never proof of End.
+        if (communicationRecording()) {
+            missingAudioSince = 0L
+        } else if (missingAudioSince == 0L) {
+            missingAudioSince = now
+        } else if (now - missingAudioSince >= 3500L && now >= nextCheckAt) {
+            nextCheckAt = now + 15000L
+            requestOverlayProbe("BACKGROUND_AUDIO_LOST")
+        }
     }
 
-    private fun scheduleClockReturn() {
-        if (clockReturnScheduled || returnToClockRequested ||
-            ChatGptBridge.backgroundSessionActive(this)) return
-        clockReturnScheduled = true
-        val generation = sessionGeneration.incrementAndGet()
-        val scheduledAt = SystemClock.elapsedRealtime()
-        MonitorLog.add(this, "CLOCK_RETURN_SCHEDULED delayMs=1200 generation=$generation")
-        val task = Runnable {
-            if (generation != sessionGeneration.get()) return@Runnable
-            val lateMs = SystemClock.elapsedRealtime() - scheduledAt - 1200L
-            MonitorLog.add(this, "CLOCK_RETURN_TIMER_FIRED latenessMs=$lateMs generation=$generation")
-            // Voice was already positively confirmed by Accessibility. Do not traverse
-            // its animated tree again: that check caused unreliable silent cancellations.
-            if (ExitControl.isStopped(this) || !chatGptForeground || !voiceObserved ||
-                ChatGptBridge.backgroundSessionActive(this)) {
-                MonitorLog.add(this, "CLOCK_RETURN_CANCEL condition_changed generation=$generation")
-                clockReturnScheduled = false
-                return@Runnable
-            }
-            ChatGptBridge.setBackgroundSession(this, true)
-            returnToClockRequested = true
-            try {
-                MonitorLog.add(this, "VOICE_FOREGROUND_RETAINED_FOR_OVERLAY")
-                mainHandler.post {
-                    if (!ExitControl.isStopped(this) && ChatGptBridge.backgroundSessionActive(this)) {
-                        removeProbeCover("voice_overlay_ready")
-                        showVoiceEndOverlay()
-                    }
+    private fun openVoiceControls(): Boolean {
+        if (voiceEndOverlay?.isShown != true) return false
+        if (rootInActiveWindow?.packageName?.toString() == TARGET) return true
+        val intent = packageManager.getLaunchIntentForPackage(TARGET) ?: return false
+        return runCatching {
+            startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun withVoiceControls(action: () -> Unit) {
+        if (!managedCall() || controlPending || !isStableVoiceWithoutPendingCommand() ||
+            photos?.sending == true || !openVoiceControls()) return
+        val session = activeVoiceSince
+        val deadline = SystemClock.elapsedRealtime() + 4000L
+        controlPending = true
+        mainHandler.post(object : Runnable {
+            override fun run() {
+                if (activeVoiceSince != session || !controlPending) return
+                if (!managedCall() || !isStableVoiceWithoutPendingCommand() ||
+                    SystemClock.elapsedRealtime() >= deadline) {
+                    controlPending = false
+                    return
                 }
-            } catch (e: Exception) {
-                ChatGptBridge.setBackgroundSession(this, false)
-                returnToClockRequested = false
-                MonitorLog.add(this, "CLOCK_RETURN_ACTIVITY_FAILED ${e.javaClass.simpleName}: ${e.message}")
+                val root = rootInActiveWindow
+                if (root?.packageName?.toString() == TARGET && isVoiceUiVisible(root)) {
+                    controlPending = false
+                    action()
+                } else mainHandler.postDelayed(this, 200L)
             }
-            clockReturnScheduled = false
-        }
-        returnRunnable = task
-        returnHandler.postDelayed(task, 1200L)
+        })
     }
 
     override fun onServiceConnected() {
@@ -1390,7 +1780,48 @@ class ChatGptUiMonitor : AccessibilityService() {
         registerAudioSessionDiagnostics()
         hideRestoreNotification() // Clear a stale panel notification after service restart.
         browsecRecovery.start()
-        if (ExitControl.isStopped(this)) return
+        if (ExitControl.isStopped(this)) {
+            interruptedCall = null
+            return
+        }
+        // Android may rebind Accessibility while the same process and call live on.
+        // Never reconstruct a call from saved preferences alone.
+        val interrupted = interruptedCall
+        interruptedCall = null
+        if (interrupted != null && ChatGptBridge.verifiedBackgroundSession(this) &&
+            (interrupted.nativeEnd || MainActivity.clockInForeground() ||
+                rootInActiveWindow?.packageName?.toString() == TARGET)) {
+            pcEnd.begin(KernelWebcam.micBaseline())
+            activeVoiceSince = interrupted.startedAt
+            voiceWindowId = interrupted.windowId
+            recoveryRequest = interrupted.uncertain
+            releaseBarrier = interrupted.barrier
+            endRecognizerFactory = interrupted.createRecognizer
+            knownMicMuted = interrupted.muted
+            voiceObserved = interrupted.confirmed
+            confirmedInCurrentLaunch = interrupted.confirmed
+            chatGptForeground = !MainActivity.clockInForeground()
+            showVoiceEndOverlay(interrupted.volumeSession)
+            if (voiceEndOverlay == null) return
+            MonitorLog.add(this, "VOICE_PANEL_REBOUND")
+            if (interrupted.nativeEnd) {
+                requireNotificationEnd("rebound")
+                if (otherApp(rootInActiveWindow?.packageName?.toString())) voiceEndOverlay?.visibility = View.GONE
+                return
+            }
+            if (pcRecovery) {
+                overlayStatus?.text = "Проверьте завершение"
+                return
+            }
+            if (ChatGptBridge.endRequested(this)) {
+                detectVoiceState(bringChatGptForEnd = true)
+            } else if (communicationRecording()) {
+                startVoiceEndCapture(interrupted.windowId, interrupted.createRecognizer)
+            } else {
+                requestOverlayProbe("REBIND_AUDIO_LOST")
+            }
+            return
+        }
         // A persisted background flag is NOT evidence that this process has
         // observed an active ChatGPT voice UI. Treat it as an unverified handoff.
         voiceObserved = false
@@ -1406,13 +1837,24 @@ class ChatGptUiMonitor : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event?.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED) {
+            if (!ExitControl.isStopped(this)) rememberCallAction(event)
+            return
+        }
         timedAccessibility("onAccessibilityEvent type=${event?.eventType ?: -1}") {
         event ?: return
         if (ExitControl.isStopped(this)) return
         val packageName = event.packageName?.toString() ?: return
         // Window-state events for other packages are needed to know when
         // ChatGPT has genuinely left the foreground. Ignore keyboard/SystemUI.
+            if (photos?.sending == true && !ChatGptBridge.endRequested(this) &&
+                (packageName == TARGET || photos?.ownsPicker(packageName) == true)) {
+            photos?.onUiChanged()
+            return
+        }
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            if (nativeEnd && (packageName == TARGET || packageName == applicationContext.packageName))
+                voiceEndOverlay?.visibility = View.VISIBLE
             if (packageName == TARGET && !chatGptForeground) {
                 chatGptForeground = true
                 if (ChatGptBridge.voiceLaunchRequested(this)) {
@@ -1423,27 +1865,23 @@ class ChatGptUiMonitor : AccessibilityService() {
                     leavingVoice = false
                     activeVoiceSince = 0L
                     knownMicMuted = null
-                    micChangePending = false
-                    cancelClockReturn("new_voice_launch")
                     MonitorLog.add(this, "VOICE_NEW_LAUNCH_RESET")
                 }
                 MonitorLog.add(this, "CHATGPT_FOREGROUND")
                 sendMicCommand(CassandraListeningService.ACTION_CHATGPT_FOREGROUND)
-            } else if (packageName != TARGET && chatGptForeground &&
-                packageName != "com.android.systemui" &&
-                packageName != "android" &&
-                packageName != applicationContext.packageName &&
-                !packageName.contains("inputmethod") &&
-                !packageName.contains("keyboard") &&
-                packageName != "com.samsung.android.honeyboard" &&
-                !packageName.contains("permissioncontroller") &&
-                !packageName.contains("packageinstaller")) {
+            } else if ((chatGptForeground || nativeEnd) && otherApp(packageName) &&
+                rootInActiveWindow?.packageName?.toString() == packageName) {
                 chatGptForeground = false
+                if (retainUnconfirmedLaunch("background_during_launch") ||
+                    retainExit(managedCall(), nativeEnd || reviewingPhoto, panelEnd, transfer != null)) {
+                    if (!nativeEnd) requireNotificationEnd("background_during_exit")
+                    // Home or another application must remain accessible.
+                    voiceEndOverlay?.visibility = View.GONE
+                    return
+                }
                 removeVoiceEndOverlay("chatgpt_background")
                 removeProbeCover("chatgpt_background")
                 leavingVoice = false
-                cancelClockReturn("chatgpt_left_foreground")
-                returnToClockRequested = false
                 ChatGptBridge.clearVoiceRequest(this)
                 clearProjectLaunch()
                 ignoreVoiceAfterProjectTimeout = false
@@ -1459,6 +1897,8 @@ class ChatGptUiMonitor : AccessibilityService() {
             }
         }
         if (packageName != TARGET) return
+            if (transfer != null || waitingForClockResume || pcRecovery || panelEnd ||
+                (nativeEnd && voiceEndOverlay != null)) return
         if (projectLaunch != null) {
             scheduleProjectLaunchScan()
             return
@@ -1532,7 +1972,8 @@ class ChatGptUiMonitor : AccessibilityService() {
         val end: AccessibilityNodeInfo? = null,
         val mic: AccessibilityNodeInfo? = null,
         val muted: Boolean? = null,
-        val projectUp: AccessibilityNodeInfo? = null
+        val projectUp: AccessibilityNodeInfo? = null,
+        val complete: Boolean = false
     )
     private var lastControlDiscoveryAt = 0L
     private var missingControlObservations = 0
@@ -1648,6 +2089,11 @@ class ChatGptUiMonitor : AccessibilityService() {
             if (launch.retryBlocked || launch.retried || now - launch.acceptedAt < 1_500L) return
             launch.sameButtonScans++
             if (launch.sameButtonScans < 2 || projectVoiceAction == null) return
+            if (recordingPresent() != false) {
+                launch.retryBlocked = true
+                return
+            }
+            if (!KernelWebcam.mayLaunch(launch.standby)) return
             launch.retried = true
             val clicked = projectVoiceAction.performAction(AccessibilityNodeInfo.ACTION_CLICK)
             MonitorLog.add(this, "VOICE_PROJECT_ROUTE step=start_voice_retry success=$clicked " +
@@ -1663,6 +2109,8 @@ class ChatGptUiMonitor : AccessibilityService() {
             }
             if (!finishedScan || connectionIndicator ||
                 !launch.pacing.allow("start_voice", now)) return
+            watchCallNotification(true)
+            if (cancelForPc(launch)) return
             val clicked = projectVoiceAction.performAction(AccessibilityNodeInfo.ACTION_CLICK)
             val clickedAt = SystemClock.elapsedRealtime()
             if (clicked) {
@@ -1683,6 +2131,8 @@ class ChatGptUiMonitor : AccessibilityService() {
             launch.returningFromProjectChat && up != null -> return
             projectName != null && up != null -> "back_from_project_chat" to up
             projectTabs && up != null -> "leave_project" to up
+            up != null && projects == null && explore == null && finishedScan &&
+                voiceButtons.isEmpty() && !connectionIndicator -> "leave_subpage" to up
             projects != null -> "open_projects" to projects
             else -> "open_explore" to explore
         }
@@ -1737,21 +2187,24 @@ class ChatGptUiMonitor : AccessibilityService() {
      */
     private fun controlsIn(root: AccessibilityNodeInfo, forceDiscovery: Boolean = false): VoiceControls {
         if (root.packageName?.toString() != TARGET) return VoiceControls()
-        val start = cachedControl(root, "start")
-        val end = cachedControl(root, "end")
-        val mic = cachedControl(root, "mic")
-        if (!forceDiscovery && (start != null || (end != null && mic != null))) {
-            missingControlObservations = 0
-            if (!loggedRuntimeCacheHit) {
-                loggedRuntimeCacheHit = true
-                MonitorLog.add(this, "A11Y_CONTROL_CACHE_HIT process_only=true " +
-                    "start=${start != null} end=${end != null} mic=${mic != null}")
+        // A forced exit check needs the entire tree. Do not follow stale paths first.
+        if (!forceDiscovery) {
+            val start = cachedControl(root, "start")
+            val end = cachedControl(root, "end")
+            val mic = cachedControl(root, "mic")
+            if (start != null || (end != null && mic != null)) {
+                missingControlObservations = 0
+                if (!loggedRuntimeCacheHit) {
+                    loggedRuntimeCacheHit = true
+                    MonitorLog.add(this, "A11Y_CONTROL_CACHE_HIT process_only=true " +
+                        "start=${start != null} end=${end != null} mic=${mic != null}")
+                }
+                return VoiceControls(start, end, mic, when (mic?.contentDescription?.toString()?.trim()) {
+                    "Включить микрофон" -> true
+                    "Выключить микрофон" -> false
+                    else -> null
+                })
             }
-            return VoiceControls(start, end, mic, when (mic?.contentDescription?.toString()?.trim()) {
-                "Включить микрофон" -> true
-                "Выключить микрофон" -> false
-                else -> null
-            })
         }
         // Do not run full scans on every animated Accessibility event.
         // On stable known UI mappings, wait for repeated evidence before a
@@ -1838,7 +2291,7 @@ class ChatGptUiMonitor : AccessibilityService() {
             val upRect = Rect().also(control::getBoundsInScreen)
             upRect.right <= titleRect.left && titleRect.centerY() in upRect.top..upRect.bottom
         }
-        return VoiceControls(foundStart, foundEnd, foundMic, foundMuted, up)
+        return VoiceControls(foundStart, foundEnd, foundMic, foundMuted, up, queue.isEmpty() && !ambiguous)
     }
 
     private data class ProbeUi(val rootIsChatGpt: Boolean, val end: Boolean,
@@ -1863,6 +2316,14 @@ class ChatGptUiMonitor : AccessibilityService() {
      */
     private fun finishVerifiedVoiceSession(source: String) {
         if (waitingForClockResume || ExitControl.isStopped(this)) return
+        if (transfer != null || pcRecovery) {
+            if (source != "USB" || transfer?.verifying != true || releaseBarrier?.released == false) return
+            recoveryRequest = null
+            releaseBarrier = null
+        }
+        nativeEnd = false
+        panelEnd = false
+        inactiveWindow = null
         ChatGptBridge.clearProbe(this)
         ChatGptBridge.clearEndRequest(this)
         manualInactiveVerificationPending = false
@@ -1871,13 +2332,12 @@ class ChatGptUiMonitor : AccessibilityService() {
         autoEndPending = false
         spokenEndPending = false
         stopVoiceEndCapture()
-        cancelClockReturn("verified_voice_end")
+        voiceVolume?.restore()
         voiceObserved = false
         confirmedInCurrentLaunch = false
         activeVoiceSince = 0L
         leavingVoice = false
         knownMicMuted = null
-        micChangePending = false
         ChatGptBridge.confirmEnded(this, source)
         waitingForClockResume = true
         if (!endButtonPending) endTapAt = SystemClock.elapsedRealtime()
@@ -1889,17 +2349,35 @@ class ChatGptUiMonitor : AccessibilityService() {
             })
             MonitorLog.add(this, "CLOCK_RETURN_START_DISPATCHED source=$source")
         } catch (e: Exception) {
-            waitingForClockResume = false
             MonitorLog.add(this, "CLOCK_RETURN_START_FAILED source=$source " +
                 "error=${e.javaClass.simpleName}")
-            removeVoiceEndOverlay("clock_navigation_failed")
-            sendMicCommand(CassandraListeningService.ACTION_CONFIRM_VOICE_ENDED)
+            retryClockReturn()
         }
+    }
+
+    private fun retryClockReturn() {
+        if (MainActivity.canShowUsbPreview()) return clockResumedAfterVoice(this)
+        if (rootInActiveWindow?.packageName?.toString() != TARGET) return
+        runCatching {
+            startActivity(Intent(this, MainActivity::class.java).addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+        }.onFailure { performGlobalAction(GLOBAL_ACTION_HOME) }
     }
 
     private fun restoreEndButtonForRetry(reason: String) {
         if (!endButtonPending || waitingForClockResume) return
+        if (transfer?.verifying == true) {
+            recoveryRequest = transfer?.also { it.requireManualCheck() }
+            voiceEndCapture?.stop()
+        }
+        cancelPcEnd()
         endButtonPending = false
+        showTilesForPc = false
+        if (KernelWebcam.paired) {
+            if (reason != "pc_cancelled") pcEnd.begin(KernelWebcam.micBaseline())
+            mainHandler.removeCallbacks(checkPc)
+            mainHandler.post(checkPc)
+        }
         manualInactiveVerificationPending = false
         explicitEndClicked = false
         autoEndPending = false
@@ -1910,7 +2388,8 @@ class ChatGptUiMonitor : AccessibilityService() {
             text = "✕"
             updateEndTileCountdown()
         }
-        refreshMicTile()
+        refreshVoicePanel()
+        if (pcRecovery) overlayStatus?.text = "Проверьте завершение"
         if (voiceObserved && overlayOutputLevel == null) startOverlayOutputMeter()
         MonitorLog.add(this, "VOICE_END_RETRY_READY reason=$reason")
     }
@@ -1966,6 +2445,8 @@ class ChatGptUiMonitor : AccessibilityService() {
     }
 
     private fun detectVoiceState(bringChatGptForEnd: Boolean = false, forceEndScan: Boolean = false) {
+        if (transfer != null || waitingForClockResume || pcRecovery || panelEnd ||
+            (nativeEnd && voiceEndOverlay != null)) return
         timedAccessibility("detectVoiceState") {
         if (projectLaunch != null && !ChatGptBridge.endRequested(this) &&
             !ChatGptBridge.probeRequested(this)) {
@@ -1979,6 +2460,7 @@ class ChatGptUiMonitor : AccessibilityService() {
         }
         // The second session can expose different paths. An explicit End must
         // not wait for five cache misses on a screen that may emit no events.
+        if (photos?.sending == true && !ChatGptBridge.endRequested(this)) return
         val controls = controlsIn(root, forceDiscovery = bringChatGptForEnd || forceEndScan)
         val launchNode = controls.start
         val endNode = controls.end
@@ -1986,19 +2468,10 @@ class ChatGptUiMonitor : AccessibilityService() {
         val hasMute = controls.mic != null
         val detectedMicMuted = controls.muted
         val voiceNow = hasEnd && hasMute
-        if (voiceNow && detectedMicMuted != null) {
-            if (micChangePending) {
-                if (detectedMicMuted == micChangeDesired) {
-                    micChangePending = false
-                    knownMicMuted = detectedMicMuted
-                    MonitorLog.add(this, "VOICE_MIC_CONFIRMED muted=$knownMicMuted")
-                    refreshMicTile()
-                }
-            } else if (knownMicMuted != detectedMicMuted) {
-                knownMicMuted = detectedMicMuted
-                refreshMicTile()
-                MonitorLog.add(this, "VOICE_MIC_STATE muted=$knownMicMuted")
-            }
+        if (voiceNow && detectedMicMuted != null && knownMicMuted != detectedMicMuted) {
+            knownMicMuted = detectedMicMuted
+            refreshVoicePanel()
+            MonitorLog.add(this, "VOICE_MIC_STATE muted=$knownMicMuted")
         }
         // UI probe after sustained lack of observable recording. It never clicks
         // End; Vosk resumes only after TWO INACTIVE_UI observations.
@@ -2030,7 +2503,6 @@ class ChatGptUiMonitor : AccessibilityService() {
                             "rootChatGpt=$rootIsChatGpt end=${second.end} " +
                             "mic=${second.mic} start=${second.start} recovery=$recovery")
                         ChatGptBridge.clearProbe(this)
-                        removeProbeCover("probe_result_$result")
                         // IMPORTANT: an AUDIO_ZERO probe must NOT navigate to
                         // our clock while ChatGPT Voice is still ACTIVE or UNKNOWN.
                         if (autoTimeout && result == "ACTIVE" &&
@@ -2059,8 +2531,7 @@ class ChatGptUiMonitor : AccessibilityService() {
                         } else {
                             MonitorLog.add(this, "VOICE_PROBE_NO_RESUME result=$result")
                         }
-                        // Keep ChatGPT and its overlay visible on ACTIVE/UNKNOWN.
-                        // We must neither restart Vosk nor leave a stale black cover.
+                        returnFromProbe()
                     }, 450L)
                 }, 700L)
             }
@@ -2115,6 +2586,7 @@ class ChatGptUiMonitor : AccessibilityService() {
             return
         }
         if (voiceNow) {
+            if (voiceEndOverlay == null && !ChatGptBridge.backgroundSessionActive(this)) return
             if (waitingForClockResume || ignoreVoiceAfterProjectTimeout ||
                 ChatGptBridge.voiceLaunchRequested(this)) return
             confirmVoiceActive()
@@ -2128,41 +2600,18 @@ class ChatGptUiMonitor : AccessibilityService() {
             // Wait for a second stable scan; a single transient tree is not enough.
             leavingVoice = true
             mainHandler.postDelayed({
-                if (ExitControl.isStopped(this) || !chatGptForeground || !leavingVoice) return@postDelayed
+                if (!leavingVoice) return@postDelayed
+                leavingVoice = false
+                if (ExitControl.isStopped(this) || !chatGptForeground) return@postDelayed
                 val freshRoot = rootInActiveWindow ?: return@postDelayed
                 if (freshRoot.packageName?.toString() != TARGET) return@postDelayed
-                val freshControls = controlsIn(freshRoot)
+                if (panelEnd || nativeEnd || transfer != null || photos?.sending == true) return@postDelayed
+                val freshControls = controlsIn(freshRoot, forceDiscovery = true)
                 if (confirmedInCurrentLaunch &&
                     !ChatGptBridge.voiceLaunchRequested(this) &&
-                    freshControls.start != null && freshControls.end == null &&
-                    freshControls.mic == null) {
-                    cancelClockReturn("voice_finished")
-                    stopVoiceEndCapture()
-                    voiceObserved = false
-                    confirmedInCurrentLaunch = false
-                    activeVoiceSince = 0L
-                    leavingVoice = false
-                    returnToClockRequested = false
-                    knownMicMuted = null
-                    micChangePending = false
-                    ChatGptBridge.confirmEnded(this, "CHATGPT_UI_FINISHED")
-                    // On an automatic end the service still owns the microphone
-                    // handoff. Keep the panel until the clock has resumed and
-                    // use the SAME Vosk restart path as the manual End button.
-                    waitingForClockResume = true
-                    endTapAt = SystemClock.elapsedRealtime()
-                    MonitorLog.add(this, "VOICE_FINISHED_RETURNING_HOME resumeVoskOnClock=true")
-                    try {
-                        startActivity(Intent(this, MainActivity::class.java).apply {
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                        })
-                    } catch (e: Exception) {
-                        waitingForClockResume = false
-                        removeVoiceEndOverlay("voice_finished_navigation_failed")
-                        MonitorLog.add(this, "VOICE_FINISHED_CLOCK_RETURN_FAILED ${e.javaClass.simpleName}")
-                        sendMicCommand(CassandraListeningService.ACTION_CONFIRM_VOICE_ENDED)
-                    }
-                } else leavingVoice = false
+                    inactive(freshControls)) {
+                    finishVerifiedVoiceSession("CHATGPT_UI_FINISHED")
+                }
             }, 800L)
         }
         } // timedAccessibility: detectVoiceState
@@ -2195,35 +2644,50 @@ class ChatGptUiMonitor : AccessibilityService() {
         voiceLaunchTimeoutGeneration.incrementAndGet()
         leavingVoice = false
         ChatGptBridge.clearVoiceRequest(this)
-        // Voice stays in the foreground, beneath the overlay already shown
-        // BEFORE ChatGPT launch. No clock-return timer or second overlay.
+        // Keep the panel across the return to Linda.
         if (activeVoiceSince == 0L) activeVoiceSince = SystemClock.elapsedRealtime()
-        refreshMicTile()
-        revealVoiceTiles()
         if (!ChatGptBridge.backgroundSessionActive(this)) {
             ChatGptBridge.setBackgroundSession(this, true)
-            MonitorLog.add(this, "VOICE_FOREGROUND_RETAINED_FOR_OVERLAY")
+            missingAudioSince = 0L
+            nextCheckAt = 0L
+            nextReturnAt = 0L
         }
+        updateVoiceVolume()
+        refreshVoicePanel()
+        revealVoiceTiles()
         // Check public playback/routing information after verified Voice start.
         if (overlayOutputLevel == null) logPlaybackRouting("voice_confirmed")
         startOverlayOutputMeter()
     }
 
+    private data class InterruptedCall(
+        val startedAt: Long, val muted: Boolean?, val windowId: Int,
+        val confirmed: Boolean,
+        val nativeEnd: Boolean,
+        val uncertain: UsbVoiceTransfer?, val barrier: ChatGptVoiceEndCapture?,
+        val volumeSession: VoiceVolumeSession,
+        val createRecognizer: () -> org.vosk.Recognizer?
+    )
+    private var voiceWindowId = -1
+    private var endRecognizerFactory: (() -> org.vosk.Recognizer?)? = null
+
     private fun startVoiceEndCapture(windowId: Int, createRecognizer: () -> org.vosk.Recognizer?) {
+        voiceWindowId = windowId
+        endRecognizerFactory = createRecognizer
         // This capture path has been verified on Android 10 with a Jarvis overlay.
         if (Build.VERSION.SDK_INT != Build.VERSION_CODES.Q || voiceEndOverlay == null) return
         val startedAt = activeVoiceSince
         val recognizer = runCatching(createRecognizer).getOrNull() ?: return
         voiceEndCapture = ChatGptVoiceEndCapture(this, recognizer) { phraseStart, phraseEnd ->
             val button = voiceEndButton ?: return@ChatGptVoiceEndCapture
-            if (activeVoiceSince != startedAt || !chatGptForeground || ExitControl.isStopped(this) ||
+            if (activeVoiceSince != startedAt || !managedCall() ||
                 leavingVoice || waitingForClockResume || !button.isShown || !button.isEnabled ||
                 endButtonPending || !isStableVoiceWithoutPendingCommand()
             ) return@ChatGptVoiceEndCapture
             val root = rootInActiveWindow ?: return@ChatGptVoiceEndCapture
-            if (root.windowId != windowId || root.packageName?.toString() != TARGET ||
-                !isVoiceUiVisible(root)
-            ) return@ChatGptVoiceEndCapture
+            val onClock = MainActivity.clockInForeground() && root.packageName?.toString() == packageName
+            if (!onClock && (root.windowId != windowId || root.packageName?.toString() != TARGET ||
+                !isVoiceUiVisible(root))) return@ChatGptVoiceEndCapture
             val output = overlayOutputLevel ?: return@ChatGptVoiceEndCapture
             val playbackBlock = output.commandPlaybackBlock(phraseStart, phraseEnd)
             if (playbackBlock != null) {
@@ -2258,6 +2722,7 @@ class ChatGptUiMonitor : AccessibilityService() {
     }
 
     override fun onInterrupt() {
+        if (transfer != null || panelEnd) requireNotificationEnd("interrupted")
         stopVoiceEndCapture()
         MonitorLog.add(this, "ACCESSIBILITY_INTERRUPTED")
     }
@@ -2266,8 +2731,15 @@ class ChatGptUiMonitor : AccessibilityService() {
         browsecRecovery.stop()
         unregisterAudioSessionDiagnostics()
         voiceLaunchTimeoutGeneration.incrementAndGet()
+        if (managedCall() && (confirmedInCurrentLaunch || nativeEnd) && instance === this) {
+            interruptedCall = endRecognizerFactory?.let {
+                InterruptedCall(activeVoiceSince, knownMicMuted, voiceWindowId, confirmedInCurrentLaunch,
+                    nativeEnd || reviewingPhoto || panelEnd || endButtonPending || photos?.sending == true,
+                    (recoveryRequest ?: transfer)?.also { it.requireManualCheck() }, releaseBarrier,
+                    voiceVolume?.session ?: VoiceVolumeSession(), it)
+            }
+        }
         removeVoiceEndOverlay("service_destroyed")
-        cancelClockReturn("service_destroyed")
         removeProbeCover("service_destroyed")
         if (instance === this) instance = null
         mainHandler.removeCallbacksAndMessages(null)
@@ -2281,51 +2753,129 @@ class ChatGptUiMonitor : AccessibilityService() {
 
     companion object {
         const val TARGET = "com.openai.chatgpt"
+        private var interruptedCall: InterruptedCall? = null
         private const val VOICE_PROJECT = "Голосовые чаты Джарвис"
         // Static lifetime is this app process only (never persisted).
         private val runtimeControlAddresses = mutableMapOf<String, ControlAddress>()
         @Volatile private var instance: ChatGptUiMonitor? = null
+        internal fun pcAudioRequested() {
+            val service = instance ?: return
+            if (service.voiceEndOverlay == null || service.endButtonPending) return
+            service.mainHandler.removeCallbacks(service.checkPc)
+            service.checkPc.run()
+        }
+
+        internal fun tryClockReturn(context: Context): Boolean {
+            val service = instance ?: return false
+            if (!service.waitingForClockResume && (service.coverView == null ||
+                ChatGptBridge.probeRequested(context) || ChatGptBridge.endRequested(context))) return false
+            if (MainActivity.canShowUsbPreview()) clockResumedAfterVoice(context)
+            return true
+        }
+        internal fun adjustVoiceVolume(direction: Int) = instance?.updateVoiceVolume(direction) == true
+        internal fun deferSpeakerProfile(index: Int) =
+            instance?.voiceVolume?.session?.deferProfile(index) == true
         /** Called by the existing clock Activity after it has resumed. */
         fun clockResumedAfterVoice(context: Context) {
             val service = instance ?: return
-            if (!service.waitingForClockResume) return
+            if (service.waitingForClockResume && !MainActivity.canShowUsbPreview()) return
+            if (MainActivity.canShowUsbPreview() && !ChatGptBridge.probeRequested(context) &&
+                !ChatGptBridge.endRequested(context)) service.removeProbeCover("clock_focused")
+            service.chatGptForeground = false
+            if (!service.waitingForClockResume) {
+                if (service.nativeEnd && ChatGptBridge.verifiedBackgroundSession(context) &&
+                    service.screenAvailable() && !ExitControl.isStopped(context)) {
+                    service.openVoiceControls()
+                    return
+                }
+                if (!ChatGptBridge.backgroundSessionActive(context) &&
+                    !ChatGptBridge.voiceLaunchRequested(context)) {
+                    service.sendMicCommand(CassandraListeningService.ACTION_CHATGPT_LEFT)
+                }
+                return
+            }
+            val t = service.transfer
+            if (t != null && !t.claimReturn(service.waitingForClockResume, MainActivity.canShowUsbPreview())) return
             service.waitingForClockResume = false
+            if (service.showTilesForPc) {
+                MainActivity.showDashboard()
+                service.showTilesForPc = false
+            }
             MonitorLog.add(context, "CLOCK_RETURN_RESUMED sinceTapMs=${SystemClock.elapsedRealtime() - service.endTapAt}")
             service.removeVoiceEndOverlay("clock_resumed")
             service.removeProbeCover("clock_resumed")
+            val requested = KernelWebcam.liveMicKey()
+            if (requested != null && (t == null || requested == t.key) && !ExitControl.isStopped(context) &&
+                !ExitControl.micPaused(context) && MainActivity.canShowUsbPreview()) {
+                Webcam.poll(context)
+                if (Webcam.pcVisible && KernelWebcam.micRequest() == requested.second &&
+                    KernelWebcam.liveMicKey() == requested) {
+                    MonitorLog.add(context, "USB_RESUME_COMMAND_DISPATCH sinceTapMs=${SystemClock.elapsedRealtime() - service.endTapAt}")
+                    service.sendMicCommand(CassandraListeningService.ACTION_CONFIRM_VOICE_ENDED)
+                    return
+                }
+            }
             // Allow the clock to draw before the Vosk recognizer is restarted.
             service.mainHandler.postDelayed({
                 MonitorLog.add(context, "VOSK_RESUME_COMMAND_DISPATCH sinceTapMs=${SystemClock.elapsedRealtime() - service.endTapAt}")
                 service.sendMicCommand(CassandraListeningService.ACTION_CONFIRM_VOICE_ENDED)
             }, 350L)
         }
-        fun coverForLaunch(context: Context, createEndRecognizer: () -> org.vosk.Recognizer?) {
-            val service = instance
-            if (service == null) {
-                MonitorLog.add(context, "VOICE_LAUNCH_COVER_UNAVAILABLE accessibility_not_connected")
-                return
+        // addView alone does not mean Linda has drawn a frame yet.
+        internal fun launchCovered(context: Context, intent: Intent,
+                          standby: UsbStandby.Window? = null,
+                          createEndRecognizer: (() -> org.vosk.Recognizer?)? = null,
+                          onFailure: () -> Unit = {}) {
+            val voice = createEndRecognizer != null
+            val probe = !voice && ChatGptBridge.probeRequested(context)
+            fun failed() {
+                MonitorLog.add(context, "CHATGPT_COVERED_LAUNCH_FAILED voice=$voice")
+                if (probe) ChatGptBridge.clearProbe(context)
+                else if (!voice) ChatGptBridge.clearEndRequest(context)
+                onFailure()
             }
-            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
-                service.startVoiceLaunchTimeout(createEndRecognizer)
-                service.showVoiceEndOverlay()
-            } else {
-                service.mainHandler.post {
-                    if (ChatGptBridge.voiceLaunchRequested(service)) {
-                        service.startVoiceLaunchTimeout(createEndRecognizer)
-                        service.showVoiceEndOverlay()
+            val service = instance ?: return failed()
+            service.mainHandler.post {
+                fun requested() = instance === service && !ExitControl.isStopped(context) &&
+                    (!voice || KernelWebcam.mayLaunch(standby)) &&
+                    if (voice) ChatGptBridge.voiceLaunchRequested(context)
+                    else if (probe) ChatGptBridge.probeRequested(context) else ChatGptBridge.endRequested(context)
+                if (!requested()) return@post failed()
+                if (createEndRecognizer != null) {
+                    service.startVoiceLaunchTimeout(standby, createEndRecognizer)
+                    service.showVoiceEndOverlay()
+                } else if (service.voiceEndOverlay == null) service.showProbeCover()
+                val panel = service.voiceEndOverlay ?: if (voice) null else service.coverView
+                fun dispatch() {
+                    if (voice && service.waitingForClockResume) return
+                    if (panel != null && panel.isShown && panel.isLaidOut && requested() &&
+                        runCatching { context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }.isSuccess) {
+                        if (voice) service.projectLaunch?.let {
+                            it.dispatched = true
+                            service.scheduleProjectLaunchScan(it.pacing.minScanIntervalMs)
+                        }
+                        MonitorLog.add(context, "CHATGPT_COVERED_LAUNCH voice=$voice")
+                        return
                     }
+                    if (voice && service.voiceEndOverlay === panel) {
+                        service.clearProjectLaunch()
+                        service.removeVoiceEndOverlay("launch_failed")
+                    } else if (!voice) service.removeProbeCover("launch_failed")
+                    failed()
                 }
+                val frames = android.view.Choreographer.getInstance()
+                frames.postFrameCallback { frames.postFrameCallback { dispatch() } }
             }
         }
         /**
-         * Voice is already foreground underneath our own accessibility overlay:
+         * ChatGPT may be foreground without our overlay after returning from Home:
          * don't relaunch ChatGPT or cover it with another black screen.
          * A direct scan is necessary because launching an already-foreground
          * Activity does not guarantee a fresh Accessibility event.
          */
         fun probeVisibleVoiceUi(context: Context): Boolean {
             val service = instance ?: return false
-            if (!service.chatGptForeground || service.voiceEndOverlay == null ||
+            if (!service.chatGptForeground ||
                 ExitControl.isStopped(context)) return false
             service.mainHandler.postDelayed({
                 if (!ExitControl.isStopped(service) && service.chatGptForeground &&
@@ -2335,18 +2885,6 @@ class ChatGptUiMonitor : AccessibilityService() {
                 }
             }, 350L)
             return true
-        }
-        fun coverForProbe(context: Context) {
-            val service = instance
-            if (service == null) {
-                MonitorLog.add(context, "VOICE_PROBE_COVER_UNAVAILABLE accessibility_not_connected")
-                return
-            }
-            service.mainHandler.post { service.showProbeCover() }
-        }
-        fun clearProbeCover() {
-            val service = instance ?: return
-            service.mainHandler.post { service.removeProbeCover("probe_launch_failed") }
         }
     }
 }

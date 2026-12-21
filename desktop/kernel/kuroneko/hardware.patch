@@ -1,0 +1,475 @@
+--- a/drivers/input/Makefile
++++ b/drivers/input/Makefile
+@@ -31,3 +31,6 @@
+ obj-$(CONFIG_INPUT_KEYCOMBO)	+= keycombo.o
+ 
+ obj-$(CONFIG_RMI4_CORE)		+= rmi4/
++
++# Kuroneko input sources use vendor log macros absent in this tree.
++subdir-ccflags-y += -Dpr_no_info=no_printk -Dpr_no_debug=no_printk
+--- a/drivers/input/fingerprint/fpc/mtk_spi.c
++++ b/drivers/input/fingerprint/fpc/mtk_spi.c
+@@ -152,7 +152,6 @@
+ static int hw_reset(struct  fpc_data *fpc)
+ {
+ 	int irq_gpio;
+-	struct device *dev = fpc->dev;
+ 
+ 	select_pin_ctl(fpc, "fpsensor_fpc_rst_high");
+ 	usleep_range(FPC_RESET_HIGH1_US, FPC_RESET_HIGH1_US + 100);
+--- a/include/linux/input.h
++++ b/include/linux/input.h
+@@ -529,6 +529,7 @@
+ 
+ int input_ff_upload(struct input_dev *dev, struct ff_effect *effect, struct file *file);
+ int input_ff_erase(struct input_dev *dev, int effect_id, struct file *file);
++int input_ff_flush(struct input_dev *dev, struct file *file);
+ 
+ int input_ff_create_memless(struct input_dev *dev, void *data,
+ 		int (*play_effect)(struct input_dev *, void *, struct ff_effect *));
+--- a/drivers/usb/gadget/function/f_uvc.c
++++ b/drivers/usb/gadget/function/f_uvc.c
+@@ -305,7 +305,9 @@
+ 			if (config_ep_by_speed(cdev->gadget, f, uvc->control_ep))
+ 				return -EINVAL;
+ 
+-		usb_ep_enable(uvc->control_ep);
++		ret = usb_ep_enable(uvc->control_ep);
++		if (ret)
++			return ret;
+ 
+ 		if (uvc->state == UVC_STATE_DISCONNECTED) {
+ 			memset(&v4l2_event, 0, sizeof(v4l2_event));
+@@ -356,7 +358,9 @@
+ 				&(uvc->func), uvc->video.ep);
+ 		if (ret)
+ 			return ret;
+-		usb_ep_enable(uvc->video.ep);
++		ret = usb_ep_enable(uvc->video.ep);
++		if (ret)
++			return ret;
+ 
+ 		memset(&v4l2_event, 0, sizeof(v4l2_event));
+ 		v4l2_event.type = UVC_EVENT_STREAMON;
+--- a/drivers/misc/mediatek/usb20/musb_gadget.c
++++ b/drivers/misc/mediatek/usb20/musb_gadget.c
+@@ -1326,80 +1326,49 @@
+ 	DBG(0, "<%s, %d>, should not be here\n", __func__, __LINE__);
+ }
+ 
+-static void fifo_setup(struct musb *musb, struct musb_ep *musb_ep)
++/* MT6765 has 8 KiB of FIFO, with the first 512 bytes reserved for EP0.
++ * Called under musb->lock. An endpoint owns its slots until DMA is stopped.
++ */
++static int fifo_setup(struct musb *musb, struct musb_ep *ep)
+ {
+ 	void __iomem *mbase = musb->mregs;
+-	int size = 0;
+-	u16 maxpacket = musb_ep->fifo_size;
+-	u16 c_off = musb->fifo_addr >> 3;
+-	u8 c_size;
+-	int dbuffer_needed = 0;
+-
+-	/* expect hw_ep has already been zero-initialized */
+-
+-	size = ffs(max_t(u16, maxpacket, 8)) - 1;
+-	maxpacket = 1 << size;
+-
+-	DBG(0, "musb type=%s\n",
+-			(musb_ep->type == USB_ENDPOINT_XFER_BULK ? "BULK" :
+-			(musb_ep->type == USB_ENDPOINT_XFER_INT ? "INT" :
+-			(musb_ep->type == USB_ENDPOINT_XFER_ISOC ?
+-			"ISO" : "CONTROL"))));
+-	c_size = size - 3;
+-
+-	/* Set double buffer, if the transfer type is bulk or isoc. */
+-	/* So user need to take care the fifo buffer is enough or not. */
+-	if (musb_ep->fifo_mode == MUSB_BUF_DOUBLE
+-	    && (musb_ep->type == USB_ENDPOINT_XFER_BULK
+-		|| musb_ep->type == USB_ENDPOINT_XFER_ISOC)) {
+-
+-		if (check_musb_dbuffer_avail(musb, musb_ep))
+-			dbuffer_needed = 1;
+-	}
+-
+-	if (dbuffer_needed) {
+-		if ((musb->fifo_addr + (maxpacket << 1)) > (musb->fifo_size)) {
+-			DBG(0,
+-				"MUSB_BUF_DOUBLE USB FIFO is not enough!!! (%d>%d), fifo_addr=%d\n",
+-			    (musb->fifo_addr + (maxpacket << 1)),
+-			    (musb->fifo_size),
+-			    musb->fifo_addr);
+-			return;
+-		}
+-
+-		if (is_saving_mode()) {
+-			if (is_db_ok(musb, musb_ep)) {
+-				DBG(0, "Saving mode, but EP%d supports DBBUF\n",
+-				    musb_ep->current_epnum);
+-				c_size |= MUSB_FIFOSZ_DPB;
+-			}
++	unsigned int i, start, banks, mask, used = 0;
++	unsigned int limit = musb->fifo_size / 512;
++	u8 size = 6; /* log2(512) - 3 */
++	u16 offset;
++
++	if (ep->fifo_slots)
++		return -EBUSY;
++	if (ep->fifo_size != 512 || limit > 16)
++		return -EINVAL;
++	if (ep->fifo_mode == MUSB_BUF_DOUBLE &&
++	    (ep->type == USB_ENDPOINT_XFER_BULK ||
++	     ep->type == USB_ENDPOINT_XFER_ISOC) &&
++	    check_musb_dbuffer_avail(musb, ep) &&
++	    (!is_saving_mode() || is_db_ok(musb, ep)))
++		size |= MUSB_FIFOSZ_DPB;
++
++	for (i = 1; i < ARRAY_SIZE(musb->endpoints); ++i) {
++		used |= musb->endpoints[i].ep_in.fifo_slots;
++		used |= musb->endpoints[i].ep_out.fifo_slots;
++	}
++	banks = size & MUSB_FIFOSZ_DPB ? 2 : 1;
++	for (start = FIFO_START_ADDR / 512; start + banks <= limit; ++start) {
++		mask = ((1U << banks) - 1) << start;
++		if (used & mask)
++			continue;
++		ep->fifo_slots = mask;
++		offset = (start * 512) >> 3;
++		if (ep->is_in) {
++			musb_write_txfifosz(mbase, size);
++			musb_write_txfifoadd(mbase, offset);
+ 		} else {
+-			DBG(0, "EP%d supports DBBUF\n",
+-						musb_ep->current_epnum);
+-			c_size |= MUSB_FIFOSZ_DPB;
+-		}
+-	} else if ((musb->fifo_addr + maxpacket) > (musb->fifo_size)) {
+-		DBG(0, "MUSB_BUF_SINGLE USB FIFO is not enough!!! (%d>%d)\n",
+-		    (musb->fifo_addr + maxpacket), (musb->fifo_size));
+-		return;
+-	}
+-
+-	/* configure the FIFO */
+-	/* musb_writeb(mbase, MUSB_INDEX, musb_ep->hw_ep->epnum); */
+-	DBG(0,
+-		"fifo size is %d after %d, fifo address is %d, epnum %d,hwepnum %d\n",
+-	    c_size, maxpacket, musb->fifo_addr,
+-	    musb_ep->current_epnum,
+-	    musb_ep->hw_ep->epnum);
+-
+-	if (musb_ep->is_in) {
+-		musb_write_txfifosz(mbase, c_size);
+-		musb_write_txfifoadd(mbase, c_off);
+-	} else {
+-		musb_write_rxfifosz(mbase, c_size);
+-		musb_write_rxfifoadd(mbase, c_off);
+-	}
+-	musb->fifo_addr += (maxpacket << ((c_size & MUSB_FIFOSZ_DPB) ? 1 : 0));
++			musb_write_rxfifosz(mbase, size);
++			musb_write_rxfifoadd(mbase, offset);
++		}
++		return 0;
++	}
++	return -ENOSPC;
+ }
+ 
+ /* ------------------------------------------------------------ */
+@@ -1477,6 +1446,9 @@
+ 			DBG(0, "packet size beyond hardware FIFO size\n");
+ 			goto fail;
+ 		}
++		status = fifo_setup(musb, musb_ep);
++		if (status)
++			goto fail;
+ #ifndef CONFIG_MTK_MUSB_QMU_SUPPORT
+ 		musb->intrtxe |= (1 << epnum);
+ 		musb_writew(mbase, MUSB_INTRTXE, musb->intrtxe);
+@@ -1517,6 +1489,9 @@
+ 			DBG(0, "packet size beyond hardware FIFO size\n");
+ 			goto fail;
+ 		}
++		status = fifo_setup(musb, musb_ep);
++		if (status)
++			goto fail;
+ #ifndef CONFIG_MTK_MUSB_QMU_SUPPORT
+ 		musb->intrrxe |= (1 << epnum);
+ 		musb_writew(mbase, MUSB_INTRRXE, musb->intrrxe);
+@@ -1558,7 +1533,6 @@
+ #endif
+ 	}
+ 
+-	fifo_setup(musb, musb_ep);
+ 
+ #ifndef CONFIG_MTK_MUSB_QMU_SUPPORT
+ 	/* NOTE:  all the I/O code _should_ work fine without DMA, in case
+@@ -1650,6 +1624,7 @@
+ 
+ 	/* abort all pending DMA and requests */
+ 	nuke(musb_ep, -ESHUTDOWN);
++	musb_ep->fifo_slots = 0;
+ 
+ 	schedule_work(&musb->irq_work);
+ 
+@@ -3137,8 +3112,15 @@
+ 	/* clear address */
+ 	musb_writeb(musb->mregs, MUSB_FADDR, 0);
+ 
+-	/* reset fifo size */
+-	musb->fifo_addr = FIFO_START_ADDR;
++	/* A bus reset invalidates all hardware FIFO assignments. */
++	{
++		unsigned int i;
++
++		for (i = 1; i < ARRAY_SIZE(musb->endpoints); ++i) {
++			musb->endpoints[i].ep_in.fifo_slots = 0;
++			musb->endpoints[i].ep_out.fifo_slots = 0;
++		}
++	}
+ 
+ 	/* start in USB_STATE_DEFAULT */
+ 	musb->is_active = 1;
+--- a/drivers/misc/mediatek/usb20/musb_gadget.h
++++ b/drivers/misc/mediatek/usb20/musb_gadget.h
+@@ -68,6 +68,7 @@
+ 	struct musb_hw_ep *hw_ep;
+ 	struct musb *musb;
+ 	u16 fifo_size;
++	u16 fifo_slots; /* MT6765: allocated 512-byte banks, per direction */
+ 	enum musb_buf_mode fifo_mode;
+ 	u8 current_epnum;
+ 
+--- a/drivers/misc/mediatek/imgsensor/inc/kd_imgsensor.h
++++ b/drivers/misc/mediatek/imgsensor/inc/kd_imgsensor.h
+@@ -358,6 +358,7 @@
+ #define HYNIX_HI259_IV_SENSOR_ID 	0xe4
+ #define OV02B_SENSOR_ID 	0x2b
+ #define OV02B_III_SENSOR_ID 	0x2c
++#define OV02B_V_SENSOR_ID  0x2f
+ 
+ 
+ /* CAMERA DRIVER NAME */
+@@ -568,6 +569,7 @@
+ #define SENSOR_DRVNAME_GC_GC02M1_II           "gc_gc02m1_ii"
+ #define SENSOR_DRVNAME_OV_OV02B_I	"ov_ov02b_i"
+ #define SENSOR_DRVNAME_OV_OV02B_III	"ov_ov02b_iii"
++#define SENSOR_DRVNAME_OV_OV02B_V	"ov_ov02b_v"
+ #define SENSOR_DRVNAME_GC02M1MACRO_MIPI_RAW           "gc02m1macro_mipi_raw" 
+ #define SENSOR_DRVNAME_GC_GC5035_INDIA_I      "gc_gc5035_india_i"
+ #define SENSOR_DRVNAME_GC_GC5035_INDIA_II      "gc_gc5035_india_ii"
+--- a/drivers/misc/mediatek/imgsensor/src/common/v1/imgsensor_sensor_list.h
++++ b/drivers/misc/mediatek/imgsensor/src/common/v1/imgsensor_sensor_list.h
+@@ -32,6 +32,7 @@
+ UINT32 GC_GC02M1_II_SensorInit(struct SENSOR_FUNCTION_STRUCT **pfFunc);
+ UINT32 OV_OV02B_I_SensorInit(struct SENSOR_FUNCTION_STRUCT **pfFunc);
+ UINT32 OV_OV02B_III_SensorInit(struct SENSOR_FUNCTION_STRUCT **pfFunc);
++UINT32 OV_OV02B_V_SensorInit(struct SENSOR_FUNCTION_STRUCT **pfFunc);
+ UINT32 HYNIX_HI259_I_SensorInit(struct SENSOR_FUNCTION_STRUCT **pfFunc);
+ UINT32 HYNIX_HI259_II_SensorInit(struct SENSOR_FUNCTION_STRUCT **pfFunc);
+ UINT32 HYNIX_HI259_III_SensorInit(struct SENSOR_FUNCTION_STRUCT **pfFunc);
+--- a/drivers/misc/mediatek/imgsensor/src/common/v1/imgsensor_sensor_list.c
++++ b/drivers/misc/mediatek/imgsensor/src/common/v1/imgsensor_sensor_list.c
+@@ -90,6 +90,11 @@
+         SENSOR_DRVNAME_OV_OV02B_III,
+         OV_OV02B_III_SensorInit},
+ #endif
++#if defined(OV_OV02B_V)
++        {OV02B_V_SENSOR_ID,
++        SENSOR_DRVNAME_OV_OV02B_V,
++        OV_OV02B_V_SensorInit},
++#endif
+ #if defined(GC_GC02M1_II)
+         {GC02M1_SENSOR_ID,
+         SENSOR_DRVNAME_GC_GC02M1_II,
+--- a/drivers/misc/mediatek/imgsensor/src/mt6765/camera_hw/imgsensor_cfg_table.c
++++ b/drivers/misc/mediatek/imgsensor/src/mt6765/camera_hw/imgsensor_cfg_table.c
+@@ -224,6 +224,19 @@
+ 	{
+ 		SENSOR_DRVNAME_GC_GC5035_II,
+ 		{
++			{RST, Vol_Low, 3},
++			{DOVDD, Vol_1800, 1},
++			{DVDD, Vol_1200, 1},
++			{AVDD, Vol_2800, 1},
++			{RST, Vol_High, 1},
++			{SensorMCLK, Vol_High, 3},
++		},
++	},
++#endif
++#if defined(GC_GC5035_III)
++	{
++		SENSOR_DRVNAME_GC_GC5035_III,
++		{
+ 			{RST, Vol_Low, 1},
+ 			{DOVDD, Vol_1800, 1},
+ 			{DVDD, Vol_1200, 1},
+@@ -233,9 +246,9 @@
+ 		},
+ 	},
+ #endif
+-#if defined(GC_GC5035_III)
+-	{
+-		SENSOR_DRVNAME_GC_GC5035_III,
++#if defined(GC_GC5035_IIII)
++	{
++		SENSOR_DRVNAME_GC_GC5035_IIII,
+ 		{
+ 			{RST, Vol_Low, 1},
+ 			{DOVDD, Vol_1800, 1},
+@@ -246,19 +259,6 @@
+ 		},
+ 	},
+ #endif
+-#if defined(GC_GC5035_IIII)
+-	{
+-		SENSOR_DRVNAME_GC_GC5035_IIII,
+-		{
+-			{RST, Vol_Low, 1},
+-			{DOVDD, Vol_1800, 1},
+-			{DVDD, Vol_1200, 1},
+-			{AVDD, Vol_2800, 1},
+-			{RST, Vol_High, 1},
+-			{SensorMCLK, Vol_High, 1},
+-		},
+-	},
+-#endif
+ #if defined(OV_OV02B_I)
+        {
+                SENSOR_DRVNAME_OV_OV02B_I,
+@@ -274,6 +274,18 @@
+ #if defined(OV_OV02B_III)
+        {
+                SENSOR_DRVNAME_OV_OV02B_III,
++               {
++                       {RST, Vol_Low, 5},
++                       {DOVDD, Vol_1800, 1},
++                       {AVDD, Vol_2800, 1},
++                       {SensorMCLK, Vol_High, 5},
++                       {RST, Vol_High, 2},
++               },
++       },
++#endif
++#if defined(OV_OV02B_V)
++       {
++               SENSOR_DRVNAME_OV_OV02B_V,
+                {
+                        {RST, Vol_Low, 5},
+                        {DOVDD, Vol_1800, 1},
+--- a/drivers/misc/mediatek/imgsensor/src/common/v1/ov_ov02b_v/ov_ov02b_v_Sensor.c
++++ b/drivers/misc/mediatek/imgsensor/src/common/v1/ov_ov02b_v/ov_ov02b_v_Sensor.c
+@@ -30,7 +30,7 @@
+ 	no_printk(PFX "[%s] " format, __func__, ##args) */
+ #define LOG_INF(format, args...)
+ 
+-#define VAILD_GROUP 0X1
++
+ 
+ /* Camera Hardwareinfo */
+ //extern struct global_otp_struct hw_info_main2_otp;
+@@ -38,7 +38,8 @@
+ static DEFINE_SPINLOCK(imgsensor_drv_lock);
+ 
+ static struct imgsensor_info_struct imgsensor_info = {
+-    .sensor_id = OV02B_V_SENSOR_ID,
++    /* Table key 0x2f, physical OV02B silicon ID 0x2b. */
++    .sensor_id = OV02B_SENSOR_ID,
+     .checksum_value = 0xb7c53a42,       //0x6d01485c // Auto Test Mode 蓄板..
+ 
+     .pre = {
+@@ -1196,36 +1197,29 @@
+ }    /*    capture_setting  */
+ 
+ 
+-static kal_uint16 read_vendor_id_ov02b(void )
+-{
+-   kal_uint16 group1 = 0;
+-   kal_uint16 group2 = 0;
+-   //change to pate 6
++/* Only the V module is populated on this angelican revision. */
++static bool depth_module_v(kal_uint16 first, kal_uint16 second,
++                           kal_uint16 variant)
++{
++    return (first == 7 || second == 7) && variant == 4;
++}
++
++static kal_uint32 get_imgsensor_id(UINT32 *sensor_id)
++{
++    kal_uint8 i = 0;
++    kal_uint8 retry = 2;
++    kal_uint16 first, second, variant;
++
++    *sensor_id = 0xffffffff;
+     write_cmos_sensor(0xfd, 0x06);
+-   //enable otp read mode 
+     write_cmos_sensor(0x21, 0x00);
+     write_cmos_sensor(0x2f, 0x01);
+-
+-   group1 =  read_cmos_sensor(0x10);
+-   group2 =  read_cmos_sensor(0x17);
+-
+-   if((group1 != VAILD_GROUP)&&( group1 != VAILD_GROUP )){
+-    return 0; //have no otp data
+-    }else{
+-    return 1; //use otp data
+-    }
+-}
+-
+-static kal_uint32 get_imgsensor_id(UINT32 *sensor_id)
+-{
+-    kal_uint8 i = 0;
+-    kal_uint8 retry = 2;
+-    kal_uint8 flag = 0;
+-    flag = read_vendor_id_ov02b();
+-    if (0 == flag){
+-        pr_err("%s %d ov02b_i match vendor id failed\n",__func__, __LINE__);
++    first = read_cmos_sensor(0x11);
++    second = read_cmos_sensor(0x18);
++    variant = read_cmos_sensor(0x12);
++    if (!depth_module_v(first, second, variant))
+         return ERROR_SENSOR_CONNECT_FAIL;
+-        }
++
+     while (imgsensor_info.i2c_addr_table[i] != 0xff) {
+     spin_lock(&imgsensor_drv_lock);
+     imgsensor.i2c_write_id = imgsensor_info.i2c_addr_table[i];
+--- a/drivers/misc/mediatek/imgsensor/src/common/v1/imgsensor.c
++++ b/drivers/misc/mediatek/imgsensor/src/common/v1/imgsensor.c
+@@ -490,6 +490,19 @@
+ /************************************************************************
+  * imgsensor_set_driver
+  ************************************************************************/
++/* angelican MIUI V12.0.14.0 indexes libcameracustom SensorList directly.
++ * These are HAL slots, independent of the compact kernel search order. */
++static int angelican_hal_slot(const char *name)
++{
++	if (!strcmp(name, "hynix_hi1337_iiii"))
++		return 3;
++	if (!strcmp(name, "gc_gc5035_ii"))
++		return 5;
++	if (!strcmp(name, "ov_ov02b_v"))
++		return 20;
++	return -EIO;
++}
++
+ int imgsensor_set_driver(struct IMGSENSOR_SENSOR *psensor)
+ {
+     static int num1 = 0;
+@@ -620,7 +633,8 @@
+ 					    num4 = sprintf(imgsensor_name + num1 + num2 + num3, "%s", psensor_inst->psensor_name);
+ 					}
+ 
+-					ret = drv_idx;
++					ret = angelican_hal_slot(
++						psensor_inst->psensor_name);
+ 					break;
+ 				}
+ 			} else {
+@@ -2924,7 +2938,8 @@
+ 		    }
+ 
+ 		    for(j=0; j < i; j++) {
+-			if(!strcmp("ov_ov02b_i", dst[j]) || !strcmp("gc_gc02m1_ii", dst[j]) || !strcmp("ov_ov02b_iii", dst[j])){
++			if(!strcmp("ov_ov02b_i", dst[j]) || !strcmp("gc_gc02m1_ii", dst[j]) || !strcmp("ov_ov02b_iii", dst[j]) ||
++		    !strcmp("ov_ov02b_v", dst[j])){
+ 			    num4 = sprintf(buf+num1+num2+num3, "DEPTH=%s\n", dst[j]);
+ 			    no_printk("[chenxy] DEPTH=%s\n", dst[j]);
+ 			    break;

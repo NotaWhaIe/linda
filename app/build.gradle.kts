@@ -17,6 +17,12 @@ android {
         applicationId = "com.skycatslab.lindaai"
         minSdk = 28
         targetSdk = 36
+        // Only a public RSA modulus may enter the APK. Empty selects guest USB.
+        val jarvisPin = providers.gradleProperty("lindaJarvisModulus").orNull.orEmpty()
+        require(jarvisPin.isEmpty() || jarvisPin.matches(Regex("[89a-f][0-9a-f]{511}")))
+        buildConfigField("String", "JARVIS_MODULUS", "\"$jarvisPin\"")
+        val videoTest = providers.gradleProperty("lindaVideoTest").orNull == "true"
+        buildConfigField("boolean", "USB_VIDEO_TEST", videoTest.toString())
         versionCode = 1
         versionName = "1.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -45,6 +51,7 @@ android {
     }
 
     buildFeatures {
+        buildConfig = true
         compose = true
     }
 }

@@ -1,0 +1,67 @@
+--- a/drivers/misc/mediatek/usb20/musb_gadget.c
++++ b/drivers/misc/mediatek/usb20/musb_gadget.c
+@@ -1540,6 +1540,7 @@
+ 	 */
+ 	/* interrupt mode ep don't use dma */
+ 	if (is_dma_capable() && musb->dma_controller
++		&& musb_ep->type != USB_ENDPOINT_XFER_ISOC
+ 		&& musb_ep->type != USB_ENDPOINT_XFER_INT) {
+ 		struct dma_controller *c = musb->dma_controller;
+ 
+@@ -1601,6 +1602,11 @@
+ #ifndef CONFIG_MTK_MUSB_QMU_SUPPORT
+ 		musb->intrtxe &= ~(1 << epnum);
+ 		musb_writew(musb->mregs, MUSB_INTRTXE, musb->intrtxe);
++		if (!musb_ep->dma) {
++			u16 flush = MUSB_TXCSR_MODE | MUSB_TXCSR_FLUSHFIFO;
++			musb_writew(epio, MUSB_TXCSR, flush);
++			musb_writew(epio, MUSB_TXCSR, flush);
++		}
+ #endif
+ 		musb_writew(epio, MUSB_TXMAXP, 0);
+ 	} else {
+--- a/drivers/usb/gadget/function/f_uac2.c
++++ b/drivers/usb/gadget/function/f_uac2.c
+@@ -24,6 +24,10 @@
+ 
+ /* Keep everyone on toes */
+ #define USB_XFERS	2
++
++/* Single microphone function. Expose host demand, never an audio buffer. */
++static bool host_capture;
++module_param(host_capture, bool, 0444);
+ 
+ /*
+  * The driver implements a simple UAC_2 topology.
+@@ -768,6 +772,7 @@
+ 	if (!READ_ONCE(prm->ep_enabled))
+ 		return;
+ 
++	WRITE_ONCE(host_capture, false);
+ 	WRITE_ONCE(prm->ep_enabled, false);
+ 	/* MUSB disable aborts queued transfers before returning. */
+ 	if (usb_ep_disable(ep)) {
+@@ -1011,6 +1016,7 @@
+ 			goto failed;
+ 	}
+ 
++	WRITE_ONCE(host_capture, true);
+ 	return 0;
+ 
+ failed:
+--- a/drivers/misc/mediatek/usb20/musb_core.c
++++ b/drivers/misc/mediatek/usb20/musb_core.c
+@@ -1477,11 +1477,13 @@
++#ifdef CONFIG_MTK_MUSB_QMU_SUPPORT
+ 	/* 1. Stop Queue: Set TXQ_STOP or RXQ_STOP.
+ 	 * TQCSR0(0xA00) ~ TQCSR7(0xA70)
+ 	 * RQCSR0(0x810) ~ RQCSR7(0x880)
+ 	 */
+ 	for (i = 1; i < musb->nr_endpoints; i++) {
+ 		mtk_qmu_stop(i, 0);
+ 		mtk_qmu_stop(i, 1);
+ 	}
++#endif
+ 
+ 	/* 2. Set DMA_CNTL = 0, DMA_CNT = 0, DMA_ADDRESS = 0
+ 	 * DMA_CNTL_0(0x204) ~ DMA_CNTL_7(0x274)

@@ -1167,6 +1167,7 @@ class CassandraListeningService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        Webcam.service = this
         CassandraState.jarvisBusy.value = jarvisBusy()
         CassandraState.serviceActive.value = true
         audioCaptureDiagnostic = AudioCaptureDiagnostic(this, mainHandler)
@@ -1217,6 +1218,10 @@ class CassandraListeningService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (BuildConfig.USB_VIDEO_TEST) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         if (intent?.action == ACTION_STOP_ALL) {
             stopEverything()
             return START_NOT_STICKY
@@ -1249,6 +1254,7 @@ class CassandraListeningService : Service() {
                 }
             }
             ACTION_PAUSE -> {
+                ExitControl.setMicPaused(this, true)
                 stopWaitingForBootVpn()
                 pauseListening()
             }
@@ -1262,17 +1268,22 @@ class CassandraListeningService : Service() {
             ACTION_CHATGPT_LEFT -> returnFromChatGpt()
             ACTION_CONFIRM_VOICE_ENDED -> confirmVoiceEnded()
             ACTION_JARVIS -> {
-                if (listening && !paused && !destroyed && !chatGptOwnsMicrophone &&
+                val standby = KernelWebcam.idleWindow(capturing = true)
+                if (MainActivity.canShowUsbPreview() && !Webcam.active.value &&
+                    (!Webcam.pcReserved || standby != null) && KernelWebcam.mayLaunch(standby) &&
+                    !ExitControl.micPaused(this) && !ExitControl.isStopped(this) &&
+                    !ChatGptBridge.backgroundSessionActive(this) && !ChatGptBridge.voiceLaunchRequested(this) &&
+                    listening && !paused && !destroyed && !chatGptOwnsMicrophone &&
                     !chatGptLaunchInProgress && !jarvisBusy() && !CassandraState.isTalking.value &&
                     !CassandraState.alarmRinging.value) {
                     MonitorLog.add(this, "JARVIS_BUTTON_ACCEPTED")
-                    openProjectVoice(manual = true)
+                    openProjectVoice(manual = true, standby)
                 } else {
                     MonitorLog.add(this, "JARVIS_BUTTON_BUSY")
                     android.widget.Toast.makeText(this, "Помощник занят или на паузе", android.widget.Toast.LENGTH_SHORT).show()
                 }
             }
-            ACTION_TALK -> startConversation(activatedByVosk = false)
+            ACTION_TALK -> if (!Webcam.active.value && !Webcam.pcReserved) startConversation(activatedByVosk = false)
             ACTION_END_TALK -> endConversation("Разговор завершён", true)
             ACTION_TOGGLE_MIC_GUARD -> {
                 val newMode = !CassandraState.micGuardEnabled.value
@@ -1283,11 +1294,14 @@ class CassandraListeningService : Service() {
                     else "Эхо-защита ВЫКЛ: микрофон открыт, перебивание доступно")
             }
             ACTION_START_AFTER_BOOT -> waitForBootVpn()
-            ACTION_START, null -> requestListening()
+            ACTION_START -> if (!Webcam.active.value) {
+                ExitControl.setMicPaused(this, false)
+                requestListening()
+            }
+            null -> if (!ExitControl.micPaused(this) && !ChatGptBridge.recoveryRequired(this)) requestListening()
         }
-        // Intentional: we do not silently re-create a microphone service
-        // after the OS kills the whole process. Reopen the app to restart it.
-        return START_NOT_STICKY
+        // Recover an active session after process eviction. Respect explicit mic-off and Exit.
+        return if (ExitControl.micPaused(this)) START_NOT_STICKY else START_STICKY
     }
 
     private fun waitForBootVpn() {
@@ -1393,6 +1407,7 @@ class CassandraListeningService : Service() {
 
     /** Explicit user confirmation: never infer the end from a single audio zero. */
     private fun confirmVoiceEnded() {
+        if (ChatGptBridge.voiceLaunchRequested(this)) return
         ChatGptBridge.confirmEndedByUser(this)
         chatGptOwnsMicrophone = false
         paused = false
@@ -1402,7 +1417,100 @@ class CassandraListeningService : Service() {
         MonitorLog.add(this, "VOSK_RESUME_REQUEST_RETURNED durationMs=${SystemClock.elapsedRealtime() - resumeStartedAt}")
     }
 
+    private var resumeAfterWebcam = false
+
+    private var resumePcMic = false
+
+    internal fun syncPcMic() {
+        if (destroyed || ExitControl.isStopped(this)) return
+        if (Webcam.pcReserved && !Webcam.pcVisible) {
+            if (listening && !chatGptOwnsMicrophone && !CassandraState.isTalking.value && !conversationStarting) {
+                resumePcMic = true
+                releaseRecognizer()
+                updateNotification("Микрофон USB выключен")
+            }
+            return
+        }
+        if (resumePcMic && !paused && !chatGptOwnsMicrophone && !Webcam.active.value &&
+            !pcMicBusy() && !ExitControl.micPaused(this)) {
+            resumePcMic = false
+            requestListening()
+        }
+        if (!Webcam.pcReserved) UsbDictation.stop()
+        else if (listening && !Webcam.active.value && !CassandraState.isTalking.value && !conversationStarting) {
+            if (pcMicBusy()) {
+                resumePcMic = true
+                releaseRecognizer()
+            } else UsbDictation.prepare(this)
+        }
+    }
+
+    private fun pcMicBusy() = chatGptLaunchInProgress || ChatGptBridge.voiceLaunchRequested(this) ||
+        ChatGptBridge.backgroundSessionActive(this) || CassandraState.alarmRinging.value || jarvisBusy()
+
+    private fun deferHiddenMic(): Boolean {
+        if (!Webcam.pcReserved || Webcam.pcVisible && !pcMicBusy()) return false
+        resumePcMic = true
+        return true
+    }
+
+    internal fun beginDictation(sink: UsbMicRoute): WakeAudioCapture? {
+        if (destroyed || paused || !listening || chatGptOwnsMicrophone || chatGptLaunchInProgress ||
+            conversationStarting || CassandraState.isTalking.value || pcMicBusy() ||
+            ExitControl.micPaused(this)) return null
+        val capture = wakeCapture?.takeIf { it.dictate(sink) } ?: return null
+        capture.listenForUsbName { window ->
+            if (wakeCapture !== capture || !listening || destroyed || paused || chatGptOwnsMicrophone ||
+                !Webcam.pcVisible || !MainActivity.canShowUsbPreview() || Webcam.active.value ||
+                ExitControl.isStopped(this) || ExitControl.micPaused(this) || pcMicBusy() ||
+                conversationStarting || CassandraState.isTalking.value || !AccessibilityGate.isConnected(this) ||
+                KernelWebcam.idleWindow(capturing = true) !== window) return@listenForUsbName
+            MonitorLog.add(this, "USB_NAME_RECOGNIZED")
+            openProjectVoice(manual = false, window)
+        }
+        CassandraState.isProcessingCommand.value = false
+        cancelPendingNameCommand()
+        resetSpeechAssembly()
+        cancelPendingAlarmPrefix()
+        CassandraState.partialResult.value = "—"
+        CassandraState.wakeVoskHypothesis.value = "—"
+        CassandraState.isListening.value = false
+        CassandraState.status.value = "Микрофон для ПК · вызов по имени в ожидании"
+        updateNotification(CassandraState.status.value)
+        return capture
+    }
+
+    internal fun endDictation() {
+        if (destroyed || paused || !listening || ExitControl.isStopped(this) ||
+            ExitControl.micPaused(this) || wakeCapture?.active != true) return
+        CassandraState.isListening.value = true
+        CassandraState.status.value = "Слушаю · Vosk RU (полный словарь)"
+        updateNotification("Слушаю")
+    }
+
+    internal fun suspendForWebcam(): Boolean {
+        if (destroyed || chatGptOwnsMicrophone || chatGptLaunchInProgress || conversationStarting ||
+            CassandraState.isTalking.value || ChatGptBridge.backgroundSessionActive(this) ||
+            CassandraState.alarmRinging.value || jarvisBusy()) return false
+        resumeAfterWebcam = !paused && !ExitControl.micPaused(this)
+        pauseListening()
+        CassandraState.status.value = "Телефон используется как веб-камера"
+        updateNotification("Веб-камера · Линда на паузе")
+        return true
+    }
+
+    internal fun restoreAfterWebcam() {
+        val resume = resumeAfterWebcam
+        resumeAfterWebcam = false
+        if (destroyed || ExitControl.isStopped(this)) return
+        CassandraState.status.value = "Прослушивание остановлено"
+        updateNotification("На паузе")
+        if (resume && !ExitControl.micPaused(this)) requestListening()
+    }
+
     private fun requestListening() {
+        if (Webcam.active.value) return
+        if (ExitControl.micPaused(this)) return
         if (bootVpnCallback != null) return
         if (!AccessibilityGate.isGranted(this)) {
             releaseRecognizer()
@@ -1426,6 +1534,7 @@ class CassandraListeningService : Service() {
             return
         }
         paused = false
+        if (deferHiddenMic()) return
         if (CassandraState.isTalking.value || conversationStarting) return
         if (listening) return
         if (model != null) {
@@ -1473,6 +1582,7 @@ class CassandraListeningService : Service() {
     }
 
     private fun startRecognizer() {
+        if (Webcam.active.value || ExitControl.micPaused(this) || deferHiddenMic()) return
         if (!AccessibilityGate.isGranted(this)) {
             releaseRecognizer()
             CassandraState.status.value = "Accessibility выключена — Vosk остановлен"
@@ -1547,7 +1657,7 @@ class CassandraListeningService : Service() {
                 },
                 onDiagnostic = { message -> CassandraState.log(message) },
                 onInputLevel = { level -> CassandraState.micInputLevel.floatValue = level }
-            ).also { it.start(); wakeCapture = it }
+            ).also { it.start(pcStandby = Webcam.pcReserved); wakeCapture = it }
             // This is a NEW wake-listening session. Never display a trigger
             // left over from the conversation that has just ended.
             CassandraState.wakeVoskHypothesis.value = "—"
@@ -1555,6 +1665,11 @@ class CassandraListeningService : Service() {
             capture.resumeWake()
             listening = true
             acquireCpuWakeLock()
+            if (Webcam.pcReserved) {
+                UsbDictation.prepare(this)
+                if (!UsbDictation.ready.value) { resumePcMic = true; releaseRecognizer() }
+                return
+            }
             CassandraState.isListening.value = true
             CassandraState.status.value = "Слушаю · Vosk RU (полный словарь)"
             CassandraState.partialResult.value = "—"
@@ -1598,6 +1713,7 @@ class CassandraListeningService : Service() {
     }
 
     private fun releaseRecognizer() {
+        UsbDictation.stop(releasing = true)
         cancelPendingNameCommand()
         resetSpeechAssembly()
         clearClarification("microphone_or_service_stopped")
@@ -1732,6 +1848,13 @@ class CassandraListeningService : Service() {
         if (!AssistantVoiceCommandParser.isAllowedAddressedSpeech(completePhrase, name)) {
             MonitorLog.add(this, "COMMAND_FILTER_REJECTED stage=dispatch text=\"" +
                 diagnosticSpeechText(completePhrase) + "\"")
+            return
+        }
+        AssistantVoiceCommandParser.deskRequest(completePhrase, name)?.let { request ->
+            if (!intentPending && !commandConfirmationPending && listening && !paused) {
+                val response = DeskLink.handle(this, request)
+                if (!Webcam.active.value) speakIntentMessage(response)
+            }
             return
         }
         if (needsAlarmContinuation(completePhrase)) {
@@ -2107,6 +2230,13 @@ class CassandraListeningService : Service() {
             (commandConfirmationPending && !allowDuringClarificationTts) ||
             intentPending || weatherPending) return
         val savedName = AssistantClockSettingsStore.load(this).name
+        AssistantVoiceCommandParser.deskRequest(phrase, savedName)?.let { request ->
+            if (!speculative && !commandConfirmationPending) {
+                val response = DeskLink.handle(this, request)
+                if (!Webcam.active.value) speakIntentMessage(response)
+            }
+            return
+        }
         if (!AssistantVoiceCommandParser.hasSupportedCommandMarker(phrase, savedName)) {
             MonitorLog.add(this, "COMMAND_FILTER_REJECTED stage=api text=\"${diagnosticSpeechText(phrase)}\"")
             return
@@ -2885,6 +3015,7 @@ class CassandraListeningService : Service() {
             "COMMAND_TTS_FAILED reason=$reason"
         })
         cancelCommandConfirmation()
+        ExitControl.setMicPaused(this, true)
         pauseListening() // AudioRecord released; mic can be enabled again only manually.
         if (!played) {
             CassandraState.status.value = "Микрофон выключен · подтверждение не озвучено"
@@ -2893,7 +3024,9 @@ class CassandraListeningService : Service() {
         MonitorLog.add(this, "VOICE_COMMAND_MIC_OFF_FINALIZED played=$played")
     }
 
-    private fun openProjectVoice(manual: Boolean) {
+    private fun openProjectVoice(manual: Boolean, standby: UsbStandby.Window? = null) {
+        if (Webcam.active.value || Webcam.pcReserved && standby == null || !KernelWebcam.mayLaunch(standby) ||
+            standby != null && KernelWebcam.idleWindow(capturing = true) !== standby) return
         if (!AccessibilityGate.isGranted(this)) {
             speakIntentMessage("Для разговора с ChatGPT включи службу специальных возможностей")
         } else if (!AccessibilityGate.isConnected(this)) {
@@ -2906,7 +3039,7 @@ class CassandraListeningService : Service() {
             try {
                 if (manual) MonitorLog.add(this, "JARVIS_TOUCH_PROJECT_LAUNCH")
                 CassandraState.isProcessingCommand.value = false
-                launchChatGptVoice()
+                launchChatGptVoice(standby)
             } finally {
                 chatGptLaunchInProgress = false
                 if (!chatGptOwnsMicrophone && !commandConfirmationPending && !paused) {
@@ -2916,7 +3049,7 @@ class CassandraListeningService : Service() {
         }
     }
 
-    private fun launchChatGptVoice() {
+    private fun launchChatGptVoice(standby: UsbStandby.Window?) {
         if (!AccessibilityGate.isGranted(this)) {
             releaseRecognizer()
             CassandraState.status.value = "Accessibility выключена — ChatGPT не запускаю"
@@ -2928,8 +3061,13 @@ class CassandraListeningService : Service() {
             return
         }
         if (destroyed || paused || chatGptOwnsMicrophone) return
-        // Close AudioRecord before giving another app microphone access.
-        releaseRecognizer()
+        if (!KernelWebcam.mayLaunch(standby)) return
+        handoffPcMic(::releaseRecognizer, {
+            if (KernelWebcam.mayLaunch(standby)) startReleasedVoice(standby)
+        }, { chatGptOwnsMicrophone || paused || destroyed }, { resumePcMic = Webcam.pcReserved })
+    }
+
+    private fun startReleasedVoice(standby: UsbStandby.Window?) {
         chatGptOwnsMicrophone = true
         val launchIntent = packageManager.getLaunchIntentForPackage(ChatGptUiMonitor.TARGET)
         if (launchIntent == null) {
@@ -2943,21 +3081,18 @@ class CassandraListeningService : Service() {
         ChatGptBridge.requestVoiceLaunch(this)
         // Show black Accessibility overlay BEFORE ChatGPT is launched so its
         // normal and loading screens are hidden too. Removed when clock returns.
-        ChatGptUiMonitor.coverForLaunch(this) {
-            model?.takeUnless { destroyed }?.let { org.vosk.Recognizer(it, 16_000f) }
-        }
+        // A short Accessibility rebind can outlive this listening service.
+        val owner = java.lang.ref.WeakReference(this)
         MonitorLog.add(this, "WAKE_HANDOFF_MIC_RELEASED")
         audioCaptureDiagnostic.snapshot("WAKE_HANDOFF")
         CassandraState.status.value = "Открываю проект ChatGPT…"
-        try {
-            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            startActivity(launchIntent)
-        } catch (e: Exception) {
+        ChatGptUiMonitor.launchCovered(this, launchIntent, standby = standby, createEndRecognizer = {
+            owner.get()?.takeUnless { it.destroyed }?.model?.let { org.vosk.Recognizer(it, 16_000f) }
+        }) {
             ChatGptBridge.clearVoiceRequest(this)
-            ChatGptUiMonitor.clearProbeCover()
             chatGptOwnsMicrophone = false
-            MonitorLog.add(this, "CHATGPT_LAUNCH_FAILED ${e.javaClass.simpleName}: ${e.message}")
-            requestListening()
+            CassandraState.status.value = "Не удалось запустить разговор"
+            if (!destroyed && !paused) requestListening()
         }
     }
 
@@ -2975,6 +3110,7 @@ class CassandraListeningService : Service() {
     }
 
     private fun startConversation(activatedByVosk: Boolean) {
+        if (Webcam.active.value || Webcam.pcReserved) return
         if (destroyed || conversationStarting || CassandraState.isTalking.value) return
         if (!DeveloperApiKey.configured()) {
             CassandraState.voiceStatus.value = "API-ключ не указан в DeveloperApiKey.kt"
@@ -3191,6 +3327,11 @@ class CassandraListeningService : Service() {
     }
 
     override fun onDestroy() {
+        if (Webcam.service === this) {
+            UsbDictation.stop(releasing = true)
+            Webcam.service = null
+            if (Webcam.active.value) Webcam.stop()
+        }
         stopWaitingForBootVpn()
         contentResolver.unregisterContentObserver(accessibilityGrantObserver)
         CassandraState.isProcessingCommand.value = false

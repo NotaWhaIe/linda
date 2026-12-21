@@ -1,0 +1,59 @@
+--- a/arch/arm64/kernel/setup.c
++++ b/arch/arm64/kernel/setup.c
+@@ -40,6 +40,8 @@
+ #include <linux/proc_fs.h>
+ #include <linux/memblock.h>
+ #include <linux/of_fdt.h>
++#include <linux/libfdt.h>
++#include <linux/sizes.h>
+ #include <linux/efi.h>
+ #include <linux/psci.h>
+ #include <linux/mm.h>
+@@ -177,10 +179,36 @@
+ 		pr_warn("Large number of MPIDR hash buckets detected\n");
+ }
+ 
++/* Keep Android's property pointers independent of LK's handoff buffer.
++ * Copy before the flat-tree scans, including the reserved-memory scan.
++ * The firmware mapping and its original memblock reservation stay intact.
++ */
++static u8 linda_fdt_storage[SZ_512K] __aligned(64) __ro_after_init;
++
++static noinline void *__init linda_copy_fdt(void *src)
++{
++	u32 size;
++
++	if (!src || fdt_check_header(src))
++		return NULL;
++
++	size = fdt_totalsize(src);
++	if (size < FDT_V17_SIZE)
++		return NULL;
++	if (size > sizeof(linda_fdt_storage)) {
++		pr_warn("linda-fdt: oversized tree, using firmware mapping\n");
++		return src;
++	}
++
++	memcpy(linda_fdt_storage, src, size);
++	return linda_fdt_storage;
++}
++
+ static void __init setup_machine_fdt(phys_addr_t dt_phys)
+ {
+ 	void *dt_virt = fixmap_remap_fdt(dt_phys);
+ 
++	dt_virt = linda_copy_fdt(dt_virt);
+ 	if (!dt_virt || !early_init_dt_scan(dt_virt)) {
+ 		pr_crit("\n"
+ 			"Error: invalid device tree blob at physical address %pa (virtual address 0x%p)\n"
+@@ -191,6 +219,10 @@
+ 		while (true)
+ 			cpu_relax();
+ 	}
++
++	if (dt_virt == linda_fdt_storage)
++		pr_info("linda-fdt: using private FDT (%u bytes)\n",
++			fdt_totalsize(dt_virt));
+ 
+ 	machine_desc_set(of_flat_dt_get_machine_name());
+ 	dump_stack_set_arch_desc("%s (DT)", of_flat_dt_get_machine_name());

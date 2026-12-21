@@ -33,7 +33,7 @@ object BrightnessProbeDimmer {
                 MonitorLog.add(context, "BRIGHTNESS_SAVE_FAILED reason=$reason")
                 return
             }
-            val halfLevel = (originalLevel / 2).coerceIn(1, 255)
+            val halfLevel = (originalLevel / 2).coerceAtLeast(BrightnessScale.of(context).minimum)
             val manualSet = Settings.System.putInt(resolver, Settings.System.SCREEN_BRIGHTNESS_MODE,
                 Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
             val levelSet = Settings.System.putInt(resolver, Settings.System.SCREEN_BRIGHTNESS, halfLevel)

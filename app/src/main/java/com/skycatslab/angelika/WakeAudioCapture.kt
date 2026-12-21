@@ -152,10 +152,89 @@ class WakeAudioCapture(
 
     val audioSessionId: Int get() = recorder?.audioSessionId ?: 0
     val active: Boolean get() = running.get()
+    private val startupMute = UsbMicRoute()
+    @Volatile private var dictation: UsbMicRoute? = null
+
+    private class NameAudio(val window: UsbStandby.Window, val generation: Long, val serial: Long, val data: ByteArray)
+    private val nameAudio = LinkedBlockingQueue<NameAudio>(6)
+    private var nameThread: Thread? = null
+
+    // The USB reader never waits for Vosk. Only a final, standalone name can leave this thread.
+    internal fun listenForUsbName(onName: (UsbStandby.Window) -> Unit) {
+        if (nameThread != null) return
+        nameThread = Thread({
+            try {
+                val name = AssistantClockSettingsStore.load(context).name
+                // Include unknown speech so that unrelated words need not match the name.
+                val decoder = if (name.equals("Джарвис", true) || name.equals("Jarvis", true))
+                    Recognizer(model, SAMPLE_RATE.toFloat(),
+                        """["джарвис", "сервис", "сервиса", "сервисы", "сервер", "завис", "жар", "жарко", "держись", "отзовись", "запись", "остановись", "час", "завтра", "включи", "выключи", "привет", "[unk]"]""")
+                else Recognizer(model, SAMPLE_RATE.toFloat())
+                decoder.use {
+                    decoder.setWords(true)
+                    var previous: UsbStandby.Window? = null
+                    var generation = -1L
+                    var expected = 0L
+                    fun current(window: UsbStandby.Window, ticket: Long) =
+                        running.get() && streamGeneration == ticket && dictation?.ticket == null &&
+                            KernelWebcam.idleWindow(capturing = true) === window
+                    while (running.get()) {
+                        val part = nameAudio.poll(120, TimeUnit.MILLISECONDS)
+                        if (part == null || !current(part.window, part.generation)) {
+                            if (previous != null && !current(previous, generation)) {
+                                decoder.reset()
+                                previous = null
+                            }
+                            continue
+                        }
+                        val window = part.window
+                        val ticket = part.generation
+                        if (previous !== window || generation != ticket || expected != part.serial) {
+                            decoder.reset()
+                            previous = window
+                            generation = ticket
+                            MonitorLog.add(context, "USB_NAME_ARMED")
+                        }
+                        expected = part.serial + 1
+                        if (!decoder.acceptWaveForm(part.data, part.data.size)) continue
+                        val result = JSONObject(decoder.result)
+                        val phrase = result.optString("text")
+                        if (phrase.isBlank() || !current(window, ticket)) continue
+                        if ("[unk]" in phrase || !AssistantVoiceCommandParser.isBareName(phrase, name)) continue
+                        val words = result.optJSONArray("result") ?: continue
+                        if (words.length() == 0) continue
+                        val seconds = words.getJSONObject(words.length() - 1).getDouble("end") -
+                            words.getJSONObject(0).getDouble("start")
+                        val confidence = (0 until words.length()).minOf { i ->
+                            words.getJSONObject(i).optDouble("conf", 0.0)
+                        }
+                        if (!usbNameMatches(phrase, name, seconds, confidence)) {
+                            if (name.equals("Джарвис", true)) MonitorLog.add(context, "USB_NAME_REJECTED weak_or_short")
+                            continue
+                        }
+                        main.post { if (current(window, ticket)) onName(window) }
+                    }
+                }
+            } catch (e: Exception) {
+                if (running.get()) MonitorLog.add(context, "USB_NAME_FAILED type=${e.javaClass.simpleName}")
+            }
+        }, "LindaUsbName").apply { start() }
+    }
+
+    internal fun dictate(sink: UsbMicRoute?): Boolean = synchronized(lock) {
+        if (sink != null && (!active || mode != Mode.WAKE || dictation != null && dictation !== startupMute)) return false
+        dictation = sink
+        streamGeneration++
+        shortHistory.clear()
+        needsNewRecognizer = true
+        true
+    }
     private var lastDisplayLevel = 0f
 
-    fun start() {
+    fun start(pcStandby: Boolean = false) {
         if (!running.compareAndSet(false, true)) return
+        // Discard from the very first read, even before the service binds a route.
+        if (pcStandby) dictation = startupMute
         try {
             // Must precede AudioRecord creation and AEC session attachment.
             // Unlike a transient change made only when TTS starts, this keeps
@@ -210,7 +289,7 @@ class WakeAudioCapture(
     /** Called immediately after Vosk detects the word. Audio never stops. */
     fun beginHandoff(wakeFinal: Boolean = false) {
         synchronized(lock) {
-            if (mode != Mode.WAKE) return
+            if (mode != Mode.WAKE || dictation != null) return
             mode = Mode.BUFFER
             // Copy pre-roll from before the wake-word detection. It includes
             // «Cassandra» itself and the start of the question.
@@ -306,6 +385,9 @@ class WakeAudioCapture(
         synchronized(lock) { streamConsumer = null; streamGeneration++; sendQueue.clear() }
         runCatching { recorder?.stop() }
         recordingThread?.join(1000L)
+        nameAudio.clear()
+        nameThread?.join(1000L)
+        nameThread = null
         streamingThread?.join(500L)
         recordingThread = null
         streamingThread = null
@@ -325,15 +407,72 @@ class WakeAudioCapture(
         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
         val readBuffer = ByteArray(CHUNK_BYTES)
         var reads = 0L
+        var lastGeneration = streamGeneration
+        var lastSink = dictation
+        var lastRequest: UsbMicRoute.Ticket? = null
+        var idle: UsbStandby.Window? = null
+        val nameBuffer = ByteArray(CHUNK_BYTES)
+        var nameBytes = 0
+        var nameSerial = 0L
+        var filled = 0
         try {
             while (running.get()) {
-                val read = rec.read(readBuffer, 0, readBuffer.size)
+                val sink = dictation
+                val ticket = streamGeneration
+                val request = sink?.ticket
+                val window = if (request == null && sink != null && sink !== startupMute)
+                    KernelWebcam.idleWindow(capturing = true) else null
+                if (request !== lastRequest || sink !== lastSink || window !== idle ||
+                    (sink != null && ticket != lastGeneration)) {
+                    // Discard the partial Vosk frame and the AudioRecord backlog in
+                    // both directions. Never replay previous speech into a new owner.
+                    filled = 0
+                    idle = window
+                    nameBytes = 0
+                    nameSerial++
+                    nameAudio.clear()
+                    lastSink = sink
+                    lastRequest = request
+                    lastGeneration = ticket
+                    lastPartial = ""
+                    while (running.get() && rec.read(readBuffer,0,readBuffer.size,AudioRecord.READ_NON_BLOCKING)>0) {}
+                    continue
+                }
+                val read = rec.read(readBuffer, filled, if (sink != null) 320-filled else minOf(320,readBuffer.size-filled))
                 if (read <= 0) {
                     if (read < 0 && running.get()) error("AudioRecord.read вернул $read")
                     continue
                 }
-                // Only complete 16-bit samples, never an odd number of bytes.
-                val data = readBuffer.copyOf(read and -2)
+                if (request !== sink?.ticket || sink !== dictation || (ticket != streamGeneration && (sink != null || mode == Mode.WAKE))) {
+                    filled = 0
+                    continue
+                }
+                filled += read and -2
+                if (sink != null) {
+                    if (filled == 320) {
+                        if (request != null) {
+                            val usable = android.os.Build.VERSION.SDK_INT < 29 || runCatching {
+                                rec.activeRecordingConfiguration?.isClientSilenced == false
+                            }.getOrDefault(false)
+                            if (usable) UsbDictation.offer(request, readBuffer)
+                            else UsbDictation.silenced(request)
+                        } else if (window != null && KernelWebcam.idleWindow(capturing = true) === window) {
+                            readBuffer.copyInto(nameBuffer, nameBytes, 0, filled)
+                            nameBytes += filled
+                            if (nameBytes == nameBuffer.size) {
+                                nameBytes = 0
+                                if (!nameAudio.offer(NameAudio(window, ticket, nameSerial++, nameBuffer.copyOf()))) {
+                                    nameAudio.clear()
+                                }
+                            }
+                        }
+                        filled = 0
+                    }
+                    continue
+                }
+                if (filled < readBuffer.size) continue
+                val data = readBuffer.copyOf()
+                filled = 0
                 var energy = 0.0
                 var sampleCount = 0
                 var i = 0
@@ -356,8 +495,9 @@ class WakeAudioCapture(
                     val display = lastDisplayLevel
                     main.post { onInputLevel(display) }
                 }
-                val currentMode: Mode
+                var currentMode: Mode? = null
                 synchronized(lock) {
+                    if (dictation != null || ticket != streamGeneration && mode == Mode.WAKE) return@synchronized
                     currentMode = mode
                     when (mode) {
                         Mode.WAKE -> {
@@ -381,6 +521,7 @@ class WakeAudioCapture(
                         }
                     }
                 }
+                if (currentMode == null) continue
                 if (currentMode != Mode.WAKE) {
                     val shouldDecode = synchronized(lock) { wakeTurnAwaitingEnd }
                     if (shouldDecode) {
@@ -414,7 +555,7 @@ class WakeAudioCapture(
                     }.getOrDefault("").trim()
                     if (rawHypothesis != lastPartial && (finalized || reads % 2L == 0L)) {
                         lastPartial = rawHypothesis
-                        val epoch = streamGeneration
+                        val epoch = ticket
                         main.post {
                             val valid = synchronized(lock) {
                                 mode == Mode.WAKE && streamGeneration == epoch
@@ -423,7 +564,7 @@ class WakeAudioCapture(
                         }
                     }
                     if (finalized && rawHypothesis.isNotBlank()) {
-                        val epoch = streamGeneration
+                        val epoch = ticket
                         main.post {
                             val valid = synchronized(lock) {
                                 mode == Mode.WAKE && streamGeneration == epoch
@@ -434,7 +575,7 @@ class WakeAudioCapture(
                 }
             }
         } catch (e: Exception) {
-            if (running.get()) main.post { onCaptureError(e.message ?: "Ошибка микрофона") }
+            if (running.get()) main.post { if (running.get()) onCaptureError(e.message ?: "Ошибка микрофона") }
         } finally {
             runCatching { recognizer?.close() }
             recognizer = null

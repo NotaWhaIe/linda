@@ -14,7 +14,7 @@ class BootReceiver : BroadcastReceiver() {
         // Starting a background microphone service at boot is supported on Android 9/10.
         // On later releases, the existing foreground Activity starts the microphone.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) return
-        if (ExitControl.isStopped(context) || CassandraState.serviceActive.value ||
+        if (ExitControl.isStopped(context) || ExitControl.micPaused(context) || CassandraState.serviceActive.value ||
             !AccessibilityGate.isGranted(context) ||
             ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
                 PackageManager.PERMISSION_GRANTED

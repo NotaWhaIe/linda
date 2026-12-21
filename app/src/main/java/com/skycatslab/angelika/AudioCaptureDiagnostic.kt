@@ -141,8 +141,7 @@ internal class AudioCaptureDiagnostic(private val context: Context, private val 
                                 launch.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or
                                     android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP)
                                 MonitorLog.add(context, "VOICE_PROBE_OPENING_CHATGPT")
-                                ChatGptUiMonitor.coverForProbe(context)
-                                context.startActivity(launch)
+                                ChatGptUiMonitor.launchCovered(context, launch)
                             } else {
                                 ChatGptBridge.clearProbe(context)
                                 MonitorLog.add(context, "VOICE_PROBE_FAILED_NO_LAUNCH_INTENT")

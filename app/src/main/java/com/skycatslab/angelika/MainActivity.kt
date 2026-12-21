@@ -12,6 +12,8 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.app.TimePickerDialog
 import android.provider.Settings
+import android.media.AudioManager
+import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -66,6 +68,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -81,15 +85,14 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.animation.core.LinearEasing
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionOnScreen
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
-import kotlin.math.cos
-import kotlin.math.sin
-import kotlin.math.PI
+import kotlin.math.roundToInt
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.skycatslab.angelika.ui.theme.AngelikaTheme
@@ -100,12 +103,13 @@ import java.util.Locale
 
 /** Clock in idle mode, scrolling transcript and events during a Realtime conversation. */
 class MainActivity : ComponentActivity() {
+    private val usbNotice = UsbNotice()
     private var accessibilityGranted by mutableStateOf(false)
     private var accessibilityConnected by mutableStateOf(false)
     private var brightnessPermissionGranted by mutableStateOf(false)
     // Voice command is applied only after the user grants WRITE_SETTINGS and returns.
     private var pendingVoiceBrightnessChange: AssistantDeviceLevels.Change? = null
-    private var clockResumed = false
+    private var clockResumed by mutableStateOf(false)
     private var settingsOpenedAutomatically = false
     private var recoveryProbeAttempted = false
 
@@ -113,7 +117,26 @@ class MainActivity : ComponentActivity() {
         // Only the Clock Activity can finish itself. Do not remove a whole task:
         // that could unintentionally close the ChatGPT Activity on some devices.
         private var clockRef: java.lang.ref.WeakReference<MainActivity>? = null
-        @Volatile private var failedVoiceLaunchActiveUntil = 0L
+        internal fun clockInForeground() = clockRef?.get()?.clockResumed == true
+        internal fun canShowUsbPreview(): Boolean {
+            val clock = clockRef?.get() ?: return false
+            return clock.clockResumed && !clock.isFinishing && !clock.isDestroyed &&
+                clock.hasWindowFocus() &&
+                clock.getSystemService(android.os.PowerManager::class.java)?.isInteractive == true &&
+                clock.getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked == false
+        }
+        internal fun returnFromUsbChooser() {
+            val clock = clockRef?.get() ?: return
+            if (clock.clockResumed || clock.isFinishing || clock.isDestroyed ||
+                clock.getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked != false ||
+                clock.getSystemService(android.os.PowerManager::class.java)?.isInteractive != true) return
+            runCatching {
+                val manager = clock.getSystemService(android.app.ActivityManager::class.java)
+                @Suppress("DEPRECATION")
+                manager?.appTasks?.firstOrNull { it.taskInfo?.let { info -> info.id == clock.taskId && info.topActivity == clock.componentName } == true }?.moveToFront()
+            }
+        }
+        @Volatile private var dashboardUntil = 0L
 
         /** Open the same OS permission page as the Settings tile, from the visible
          * clock Activity. Starting an Activity directly from a background Service
@@ -144,8 +167,10 @@ class MainActivity : ComponentActivity() {
             return true
         }
 
-        fun showActiveAfterFailedVoiceLaunch() {
-            failedVoiceLaunchActiveUntil = SystemClock.elapsedRealtime() + 30_000L
+        fun showActiveAfterFailedVoiceLaunch() = showDashboard()
+
+        fun showDashboard() {
+            dashboardUntil = SystemClock.elapsedRealtime() + 30_000L
         }
 
         fun finishClockForNativeChatGpt() {
@@ -157,6 +182,15 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        val direction = when (keyCode) {
+            KeyEvent.KEYCODE_VOLUME_UP -> AudioManager.ADJUST_RAISE
+            KeyEvent.KEYCODE_VOLUME_DOWN -> AudioManager.ADJUST_LOWER
+            else -> return super.onKeyDown(keyCode, event)
+        }
+        return ChatGptUiMonitor.adjustVoiceVolume(direction) || super.onKeyDown(keyCode, event)
+    }
+
     override fun onDestroy() {
         if (clockRef?.get() === this) clockRef = null
         super.onDestroy()
@@ -164,6 +198,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        usbNotice.resume(this)
         clockResumed = true
         brightnessPermissionGranted = BrightnessProbeDimmer.canDim(this)
         BrightnessProbeDimmer.restore(this, "CLOCK_RESUMED")
@@ -191,13 +226,30 @@ class MainActivity : ComponentActivity() {
             "accessibilityGranted=$accessibilityGranted accessibilityConnected=$accessibilityConnected")
         // In the one-button Voice overlay flow, hide the overlay only once
         // these clock screens have resumed. Restart Vosk after the UI handoff.
-        window.decorView.post { ChatGptUiMonitor.clockResumedAfterVoice(this) }
+        if (!ChatGptUiMonitor.tryClockReturn(this)) {
+            window.decorView.post { ChatGptUiMonitor.clockResumedAfterVoice(this) }
+        }
         startListeningServiceIfNeeded("activity_resume")
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) ChatGptUiMonitor.tryClockReturn(this)
+        if (!hasFocus && Webcam.pcReserved && clockResumed) Webcam.pauseMedia()
+    }
+
     override fun onPause() {
+        usbNotice.pause(this)
         clockResumed = false
+        if (!Webcam.pauseForUsb()) {
+            Webcam.pauseMedia()
+        }
         super.onPause()
+    }
+
+    override fun onStop() {
+        Webcam.hidden()
+        super.onStop()
     }
 
     private fun refreshAccessibility(): Boolean {
@@ -211,6 +263,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startListeningServiceIfNeeded(source: String) {
+        if (ExitControl.micPaused(this)) return
         if (!accessibilityGranted || !hasMicrophonePermission() || CassandraState.serviceActive.value) return
         if (ChatGptBridge.recoveryRequired(this)) {
             beginStaleVoiceRecovery(source)
@@ -246,12 +299,8 @@ class MainActivity : ComponentActivity() {
         }
         CassandraState.status.value = "Проверяю прошлый разговор ChatGPT…"
         BrightnessProbeDimmer.dim(this, "STARTUP_RECOVERY_PROBE")
-        try {
-            startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        } catch (e: Exception) {
-            ChatGptBridge.clearProbe(this)
+        ChatGptUiMonitor.launchCovered(this, launch) {
             BrightnessProbeDimmer.restore(this, "STARTUP_PROBE_LAUNCH_FAILED")
-            MonitorLog.add(this, "STALE_VOICE_RECOVERY_LAUNCH_FAILED ${e.javaClass.simpleName}")
             CassandraState.status.value = "Не удалось проверить ChatGPT"
         }
     }
@@ -321,7 +370,8 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(Unit) {
                 while (true) {
                     nowElapsed = SystemClock.elapsedRealtime()
-                    delay(500L)
+                    if (clockResumed && !showSettings) Webcam.poll(this@MainActivity)
+                    delay(if (KernelWebcam.paired && clockResumed) 250L else 500L)
                 }
             }
             val permissionLauncher = rememberLauncherForActivityResult(
@@ -403,10 +453,10 @@ class MainActivity : ComponentActivity() {
                     // With or without Vosk listening, keep the OLED rest screen free
                     // from stationary controls. A touch returns to the full dashboard.
                     // Until permissions are granted, leave the active UI accessible.
-                    val idleScreen = !CassandraState.alarmRinging.value &&
+                    val idleScreen = !BuildConfig.USB_VIDEO_TEST && !Webcam.active.value && !UsbDictation.active.value && !CassandraState.alarmRinging.value &&
                         CassandraState.reminderVisibleId.longValue < 0L &&
                         accessibilityConnected && microphoneAllowed &&
-                        nowElapsed >= failedVoiceLaunchActiveUntil &&
+                        nowElapsed >= dashboardUntil &&
                         nowElapsed - maxOf(recognizedTextMs, manualWakeAt, alertEventMs) >= 30_000L
                     LaunchedEffect(idleScreen) {
                         MonitorLog.add(this@MainActivity,
@@ -420,8 +470,8 @@ class MainActivity : ComponentActivity() {
                             jarvisStarting = false
                         }
                     }
-                    val jarvisReady = microphoneAllowed && accessibilityGranted && accessibilityConnected &&
-                        CassandraState.isListening.value && !CassandraState.isProcessingCommand.value &&
+                    val jarvisReady = !Webcam.active.value && microphoneAllowed && accessibilityGranted && accessibilityConnected &&
+                        (CassandraState.isListening.value || UsbDictation.ready.value) && !CassandraState.isProcessingCommand.value &&
                         !CassandraState.jarvisBusy.value && !CassandraState.isTalking.value &&
                         !CassandraState.alarmRinging.value
                     val startJarvis: () -> Unit = {
@@ -432,12 +482,14 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     if (idleScreen) {
+                        ProximityWake { if (clockResumed) manualWakeAt = SystemClock.elapsedRealtime() }
                         FloatingIdleClockScreen(
                             onStartJarvis = if (jarvisReady) startJarvis else null,
                             clockMillis = clockMillis,
                             onShowActive = { manualWakeAt = SystemClock.elapsedRealtime() }
                         )
                     } else ClockScreen(
+                        resumed = clockResumed,
                         clockMillis = clockMillis,
                         assistantName = assistantSettings.displayName,
                         microphoneAllowed = microphoneAllowed,
@@ -454,7 +506,18 @@ class MainActivity : ComponentActivity() {
                         },
                         onDisableMic = { sendServiceAction(CassandraListeningService.ACTION_PAUSE) },
                         onEnableMic = {
-                            if (ChatGptBridge.backgroundSessionActive(this)) {
+                            if (ChatGptBridge.verifiedBackgroundSession(this)) {
+                                // Returning Home does not end Voice. Verify the UI before taking the mic.
+                                val target = packageManager.getLaunchIntentForPackage(ChatGptUiMonitor.TARGET)
+                                if (target != null && AccessibilityGate.isConnected(this) &&
+                                    (ChatGptBridge.probeRequested(this) ||
+                                        ChatGptBridge.requestProbe(this, "MIC_RESUME"))) {
+                                    MonitorLog.add(this, "MIC_RESUME_VERIFY_BACKGROUND_VOICE")
+                                    ChatGptUiMonitor.launchCovered(this, target)
+                                } else {
+                                    CassandraState.status.value = "Не удалось проверить голосовой режим ChatGPT"
+                                }
+                            } else if (ChatGptBridge.backgroundSessionActive(this)) {
                                 ChatGptBridge.confirmEndedByUser(this)
                                 sendServiceAction(CassandraListeningService.ACTION_CONFIRM_VOICE_ENDED)
                             } else if (accessibilityGranted) {
@@ -466,7 +529,10 @@ class MainActivity : ComponentActivity() {
                         accessibilityGranted = accessibilityGranted,
                         accessibilityConnected = accessibilityConnected,
                         onOpenAccessibility = { showAccessibilityExplanation = true },
-                        onOpenSettings = { showSettings = true }
+                        onOpenSettings = {
+                            Webcam.pauseMedia()
+                            showSettings = true
+                        }
                     )
                 }
                 if (showAccessibilityExplanation && !accessibilityGranted) {
@@ -536,7 +602,7 @@ class MainActivity : ComponentActivity() {
             ChatGptBridge.clearEndRequest(this)
         } else {
             MonitorLog.add(this, "VOICE_END_OPENING_CHATGPT")
-            startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            ChatGptUiMonitor.launchCovered(this, launch)
         }
     }
 
@@ -768,7 +834,7 @@ private object ClockTiles {
     val Clock = Color(0xFF0F4C6D)        // colorClock = rgb(15, 76, 109)
     // Distinct, restrained backgrounds for the eight dashboard tiles.
     val Timer = Color(0xFF14585D)       // deep teal
-    val Stopwatch = Color(0xFF343F75)   // indigo
+    val Camera = Color(0xFF343F75)   // indigo
     val Alarms = Color(0xFF513760)      // muted violet
     val Notes = Color(0xFF594527)       // bronze
     val Reminders = Color(0xFF235443)   // forest green
@@ -810,13 +876,13 @@ private fun DashboardStatusTile(
     onClick: (() -> Unit)? = null,
     extra: String? = null,
     onClose: (() -> Unit)? = null,
-    primaryColor: Color = Color.White,
-    unitLabels: Pair<String, String>? = null
+    primaryColor: Color = Color.White
 ) {
     FlatTile(modifier = modifier, color = color, onClick = onClick) {
         BoxWithConstraints(Modifier.fillMaxSize()) {
-            val numericSize = minOf(46f, (maxWidth.value - 8f) / 3.35f).coerceAtLeast(22f)
-            Row(Modifier.align(Alignment.TopStart).padding(start = 8.dp, top = 9.dp),
+            val compact = maxWidth < 125.dp || maxHeight < 115.dp
+            val numericSize = minOf(if (compact) 30f else 46f, (maxWidth.value - 8f) / 3.35f).coerceAtLeast(22f)
+            Row(Modifier.align(Alignment.TopStart).padding(start = 8.dp, top = if (compact) 2.dp else 9.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Text(symbol, color = ClockTiles.Hint, fontSize = 14.sp, maxLines = 1)
                 Spacer(Modifier.width(5.dp))
@@ -827,20 +893,10 @@ private fun DashboardStatusTile(
                 fontWeight = FontWeight.Light, fontSize = numericSize.sp,
                 maxLines = 1, softWrap = false,
                 modifier = Modifier.align(Alignment.Center).padding(horizontal = 2.dp))
-            if (unitLabels != null) {
-                Row(Modifier.align(Alignment.BottomCenter).fillMaxWidth(0.85f)
-                    .padding(bottom = 9.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
-                    Text(unitLabels.first, color = ClockTiles.Hint, fontSize = 11.sp,
-                        textAlign = TextAlign.Center, modifier = Modifier.weight(1f))
-                    Text(unitLabels.second, color = ClockTiles.Hint, fontSize = 11.sp,
-                        textAlign = TextAlign.Center, modifier = Modifier.weight(1f))
-                }
-            } else {
-                Text(extra ?: detail, color = ClockTiles.Hint, fontSize = 12.sp,
-                    maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.align(Alignment.BottomCenter)
-                        .padding(horizontal = 5.dp, vertical = 9.dp))
-            }
+            Text(extra ?: detail, color = ClockTiles.Hint, fontSize = if (compact) 11.sp else 12.sp,
+                maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.align(Alignment.BottomCenter)
+                    .padding(horizontal = 5.dp, vertical = if (compact) 2.dp else 9.dp))
             if (onClose != null) {
                 // Independent close target: the main tile remains clickable.
                 Box(Modifier.align(Alignment.TopEnd).padding(top = 4.dp, end = 4.dp)
@@ -856,6 +912,10 @@ private fun DashboardStatusTile(
 
 // Shared by the dashboard and the voice overlay.
 internal object JarvisLayout {
+    // Absolute pixels include the Redmi cutout and the application's window insets.
+    data class Center(val x: Int, val y: Int)
+    var microphone: Center? = null
+    const val cameraFooter = 25
     const val diameter = 90
     const val meterWidth = 46
     const val headerHeight = 58
@@ -864,7 +924,8 @@ internal object JarvisLayout {
 }
 
 @Composable
-private fun JarvisButton(ready: Boolean, starting: Boolean, onStart: () -> Unit) {
+private fun JarvisButton(ready: Boolean, starting: Boolean, onStart: () -> Unit,
+                         diameter: Float = JarvisLayout.diameter.toFloat(), passThrough: Boolean = false) {
     val brightness = if (starting) {
         val transition = rememberInfiniteTransition(label = "Jarvis")
         transition.animateFloat(1f, 0.55f,
@@ -873,14 +934,22 @@ private fun JarvisButton(ready: Boolean, starting: Boolean, onStart: () -> Unit)
     val enabled = ready && !starting
     val green = if (ready || starting) Color(0xFF009E60) else Color(0xFF35564C)
     Box(
-        Modifier.size(JarvisLayout.diameter.dp).clip(CircleShape)
+        Modifier.size(diameter.dp).onGloballyPositioned { layout ->
+            val origin = layout.positionOnScreen()
+            if (origin.x.isFinite() && origin.y.isFinite()) {
+                JarvisLayout.microphone = JarvisLayout.Center(
+                    (origin.x + layout.size.width / 2f).roundToInt(),
+                    (origin.y + layout.size.height / 2f).roundToInt())
+            }
+        }.clip(CircleShape)
             .background(green.copy(alpha = brightness))
             .border(2.dp, Color.White.copy(alpha = 0.32f), CircleShape)
-            .semantics { contentDescription = "Запустить Джарвиса" }
-            .clickable(enabled = enabled, role = Role.Button, onClick = onStart),
+            .then(if (!enabled && passThrough) Modifier else Modifier
+                .semantics { contentDescription = "Запустить Джарвиса" }
+                .clickable(enabled = enabled, role = Role.Button, onClick = onStart)),
         contentAlignment = Alignment.Center
     ) {
-        Canvas(Modifier.size(44.dp)) {
+        Canvas(Modifier.size((diameter * 44f / JarvisLayout.diameter).dp)) {
             val u = size.minDimension / 24f
             val ink = Color.White.copy(alpha = if (ready || starting) 1f else 0.55f)
             drawRoundRect(ink, Offset(8.5f*u, 2*u), Size(7*u, 12*u), CornerRadius(3.5f*u))
@@ -894,6 +963,7 @@ private fun JarvisButton(ready: Boolean, starting: Boolean, onStart: () -> Unit)
 
 @Composable
 private fun ClockScreen(
+    resumed: Boolean,
     clockMillis: Long,
     assistantName: String,
     microphoneAllowed: Boolean,
@@ -915,24 +985,52 @@ private fun ClockScreen(
     val time = remember(clockMillis / 60000L) {
         SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(clockMillis))
     }
-    var showClockColon by remember { mutableStateOf(true) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            showClockColon = !showClockColon
-            delay(500L)
-        }
+    val context = LocalContext.current
+    var usbMenu by remember { mutableStateOf(false) }
+    if (usbMenu && resumed) {
+        AlertDialog(
+            onDismissRequest = { usbMenu = false },
+            title = { Text("Веб-камера USB") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    if (KernelWebcam.paired) {
+                        TextButton(onClick = { usbMenu = false; KernelWebcam.retry(false) }) {
+                            Text("Подключить с Jarvis")
+                        }
+                    }
+                    if (KernelWebcam.paired) {
+                        TextButton(onClick = { usbMenu = false; Webcam.startGuest(context) }) {
+                            Text("Камера и микрофон по запросу ПК · без ADB")
+                        }
+                    }
+                    Text("В режимах ниже ADB и Jarvis отключатся.")
+                    if (!BuildConfig.USB_VIDEO_TEST) {
+                        TextButton(onClick = { usbMenu = false; Webcam.startLocal(context, LocalUsb.CALL, false) }) {
+                            Text("Фронтальная со звуком")
+                        }
+                        TextButton(onClick = { usbMenu = false; Webcam.startLocal(context, LocalUsb.CALL, true) }) {
+                            Text("Задняя со звуком")
+                        }
+                    }
+                    if (BuildConfig.USB_VIDEO_TEST) {
+                        TextButton(onClick = { usbMenu = false; Webcam.startLocal(context, LocalUsb.VIDEO, false) }) {
+                            Text("Тест фронтальной без звука")
+                        }
+                    }
+                    TextButton(onClick = { usbMenu = false; Webcam.startLocal(context, LocalUsb.VIDEO, true) }) {
+                        Text("Тест задней без звука · 90 с")
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { usbMenu = false }) { Text("Отмена") } }
+        )
     }
-    val blinkingTime = if (showClockColon) time else time.replace(':', ' ')
-    val date = remember(clockMillis / 60000L) {
-        SimpleDateFormat("EEEE, d MMMM", Locale("ru", "RU"))
-            .format(Date(clockMillis)).replaceFirstChar { it.uppercaseChar() }
-    }
-    val isListening = CassandraState.isListening.value
+    val isListening = CassandraState.isListening.value || UsbDictation.ready.value
     val isProcessing = isListening && CassandraState.isProcessingCommand.value
     // On the active screen the microphone and settings tiles are always visible.
     val recognized = CassandraState.wakeVoskHypothesis.value.ifBlank { "—" }
     // Label describes the actual state, not the action performed by tapping.
-    val micTitle = if (isListening) "Включён" else "Выключен"
+    val micTitle = if (UsbDictation.ready.value) "Готов для ПК" else if (isListening) "Включён" else "Выключен"
     val permissionsMissing = !accessibilityGranted || !microphoneAllowed
     var permissionBlinkOn by remember { mutableStateOf(true) }
     LaunchedEffect(permissionsMissing) {
@@ -962,17 +1060,31 @@ private fun ClockScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        assistantName, color = ClockTiles.Text,
-                        fontSize = 27.sp, fontWeight = FontWeight.Bold,
+                        time, color = ClockTiles.Text, fontFamily = FontFamily.Monospace,
+                        fontSize = 32.sp, fontWeight = FontWeight.Bold,
                         maxLines = 1, softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
+                        overflow = TextOverflow.Ellipsis
                     )
-                    Spacer(Modifier.width(9.dp))
+                    val remaining = CassandraState.timerRemainingSeconds.longValue
+                    if (remaining >= 0L) {
+                        Text("⌛ " + AssistantTimerDuration.countdown(remaining), color = ClockTiles.Text,
+                            fontSize = 16.sp, modifier = Modifier.padding(start = 16.dp))
+                        Text("×", color = Color(0xFFFFC37E), fontSize = 24.sp,
+                            modifier = Modifier.semantics { contentDescription = "Отменить таймер" }
+                                .clickable(onClick = onCancelTimer).padding(horizontal = 12.dp, vertical = 6.dp))
+                    }
+                    Spacer(Modifier.weight(1f))
+                    val panelContext = LocalContext.current
+                    Text("Todoist", color = Color(0xFFAFE4FF), fontSize = 15.sp,
+                        modifier = Modifier.clickable {
+                            panelContext.startActivity(Intent(panelContext, TodoistSetup::class.java))
+                        }.padding(10.dp))
                     val statusLabel = when {
                         !accessibilityGranted -> "● Нужен доступ"
                         !microphoneAllowed -> "● Нет микрофона"
                         !accessibilityConnected -> "● Подключение службы"
+                        UsbDictation.active.value -> "● Микрофон занят ПК"
+                        UsbDictation.ready.value -> "● ПК · Слушаю имя"
                         isProcessing -> "● ${assistantName} думает"
                         isListening -> "● ${assistantName} слушает команды"
                         else -> "● Пауза"
@@ -999,85 +1111,97 @@ private fun ClockScreen(
             }
         }
 
-        // Eight equally sized status tiles; the mic level strip is retained.
+        // Only the two meter composables read this state. Do not refresh the preview on audio ticks.
+        val usbDb = if (resumed && Webcam.active.value && KernelWebcam.selected && !Webcam.videoOnly) {
+            produceState<Int?>(initialValue = null) {
+                while (true) {
+                    value = KernelWebcam.usbMicDb()
+                    delay(80L)
+                }
+            }
+        } else null
         Row(
             modifier = Modifier.fillMaxWidth().weight(1f),
             horizontalArrangement = Arrangement.spacedBy(gap)
         ) {
             FlatTile(modifier = Modifier.width(JarvisLayout.meterWidth.dp).fillMaxHeight(), color = ClockTiles.Meter) {
-                MicInputMeter(Modifier.fillMaxSize())
+                MicInputMeter(Modifier.fillMaxSize(), usbDb)
             }
-            val context = LocalContext.current
             val alarmRevision = CassandraState.alarmRevision.intValue
-            val reminderRevision = CassandraState.reminderRevision.intValue
-            val noteRevision = CassandraState.noteRevision.intValue
             val alarms = remember(alarmRevision, clockMillis / 60000L) {
                 AssistantAlarmStore.load(context)
             }
-            val reminders = remember(reminderRevision, clockMillis / 60000L) {
-                AssistantReminderStore.load(context)
-            }
-            val noteCount = remember(noteRevision) { AssistantNoteStore.load(context).size }
             val nearestAlarm = remember(alarms, clockMillis / 60000L) {
                 alarms.mapNotNull { a -> a.nextMs(clockMillis)?.let { a to it } }
                     .minByOrNull { it.second }
             }
-            val nearestReminder = reminders.filter { it.deadlineMs >= clockMillis }
-                .minByOrNull { it.deadlineMs }
             val alarmTime = nearestAlarm?.second?.let {
                 SimpleDateFormat("HH:mm", Locale.ROOT).format(Date(it))
             } ?: "--:--"
-            val reminderTime = nearestReminder?.deadlineMs?.let {
-                SimpleDateFormat("HH:mm", Locale.ROOT).format(Date(it))
-            } ?: "--:--"
-            var stopwatchTick by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
-            LaunchedEffect(CassandraState.stopwatchStartedElapsedMs.longValue) {
-                while (CassandraState.stopwatchStartedElapsedMs.longValue >= 0L) {
-                    stopwatchTick = SystemClock.elapsedRealtime()
-                    delay(100L)
-                }
-            }
-            val stopwatchRunning = CassandraState.stopwatchStartedElapsedMs.longValue >= 0L
-            val stopwatchMs = CassandraState.stopwatchElapsedMs(stopwatchTick)
-            val stopwatchHasValue = stopwatchRunning || stopwatchMs > 0L
-            val stopwatchHoursMode = stopwatchMs >= 60L * 60L * 1000L
-            val stopwatchString = when {
-                !stopwatchHasValue -> "--:--"
-                stopwatchHoursMode -> "%02d:%02d".format(Locale.ROOT,
-                    stopwatchMs / 3600000L, stopwatchMs / 60000L % 60L)
-                else -> "%02d:%02d".format(Locale.ROOT,
-                    stopwatchMs / 60000L, stopwatchMs / 1000L % 60L)
-            }
-            val stopwatchLabels = if (!stopwatchHasValue) null else if (stopwatchHoursMode)
-                "часы" to "минуты" else "минуты" to "секунды"
-            val timerRemaining = CassandraState.timerRemainingSeconds.longValue
-            val timerText = if (timerRemaining >= 0L)
-                AssistantTimerDuration.countdown(timerRemaining) else "--:--"
             val nextAlarmText = if (CassandraState.alarmRinging.value)
                 "Звонит · нажми для остановки"
             else if (nearestAlarm != null) "Следующий: $alarmTime" else "Следующий: —"
-            val nextReminderText = if (nearestReminder != null)
-                "Следующее: $reminderTime" else "Следующее: —"
-            Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
-                Column(modifier = Modifier.fillMaxSize(),
+            BoxWithConstraints(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
+                val density = LocalDensity.current
+                val side = (maxWidth - JarvisLayout.diameter.dp - gap * 4) / 2
+                val controls = JarvisLayout.cameraFooter.dp
+                // Each unit contributes four physical pixels across and three down.
+                val units = with(density) {
+                    minOf((side - gap - 108.dp).roundToPx() / 4,
+                        (maxHeight - gap - controls - 100.dp).roundToPx() / 3)
+                        .coerceAtLeast(1)
+                }
+                val cameraWidth = with(density) { (units * 4).toDp() }
+                val topHeight = controls + with(density) { (units * 3).toDp() }
+                if (resumed) {
+                    androidx.compose.ui.viewinterop.AndroidView(
+                        modifier = Modifier.align(Alignment.CenterStart).width(side).fillMaxHeight(),
+                        factory = { TodoistPanel(it) }
+                    )
+                }
+                Column(Modifier.align(Alignment.CenterEnd).width(side).fillMaxHeight(),
                     verticalArrangement = Arrangement.spacedBy(gap)) {
-                    Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(gap)) {
-                        DashboardStatusTile("◷", "ЧАСЫ", blinkingTime, date,
-                            Modifier.weight(1f).fillMaxHeight(), ClockTiles.Clock)
-                        DashboardStatusTile("⌛", "ТАЙМЕР", timerText,
-                            if (timerRemaining >= 0L) "Идёт отсчёт" else "Не запущен",
-                            Modifier.weight(1f).fillMaxHeight(), ClockTiles.Timer,
-                            onClose = if (timerRemaining >= 0L) onCancelTimer else null)
-                        Spacer(Modifier.width(JarvisLayout.diameter.dp + gap * 2))
-                        DashboardStatusTile("⏱", "СЕКУНДОМЕР", stopwatchString,
-                            "Остановлен", Modifier.weight(1f).fillMaxHeight(), ClockTiles.Stopwatch,
-                            onClick = {
-                                if (stopwatchRunning) CassandraState.pauseStopwatch()
-                                else CassandraState.startStopwatch()
-                            },
-                            onClose = if (stopwatchHasValue) ({ CassandraState.resetStopwatch() }) else null,
-                            unitLabels = stopwatchLabels)
-                        DashboardStatusTile("🎙", "МИКРОФОН", if (!microphoneAllowed) "!" else if (isListening) "●" else "⊗",
+                    Row(Modifier.height(topHeight), horizontalArrangement = Arrangement.spacedBy(gap)) {
+                        val cameraTile = Modifier.width(cameraWidth).fillMaxHeight()
+                        if (Webcam.active.value && resumed && !Webcam.overlay.value) {
+                            androidx.compose.ui.viewinterop.AndroidView(
+                                modifier = cameraTile,
+                                factory = { FrontPreview(it, tile = true).apply {
+                                    contentDescription = "Выключить веб-камеру"
+                                    setOnClickListener { Webcam.stop(byUser = true) }
+                                } },
+                                onRelease = { it.close() },
+                                update = {
+                                    it.resumeTile()
+                                    it.status(when {
+                                        !Webcam.connected.value && KernelWebcam.selected -> "USB · Стоп"
+                                        !Webcam.connected.value -> "USB · Отмена"
+                                        Webcam.automatic.value -> "● ПК · Стоп"
+                                        else -> "● USB · Стоп"
+                                    })
+                                }
+                            )
+                        } else {
+                            DashboardStatusTile("📷", "ВЕБ-КАМЕРА", "USB",
+                                Webcam.message.value, cameraTile, ClockTiles.Camera,
+                                onClick = {
+                                    when {
+                                        Webcam.companion.value -> Webcam.set(context, true)
+                                        KernelWebcam.paired && KernelWebcam.busy -> Unit
+                                        KernelWebcam.selected && !Webcam.waiting.value -> usbMenu = true
+                                        else -> Webcam.set(context, !Webcam.active.value && !Webcam.waiting.value)
+                                    }
+                                },
+                                onClose = if (Webcam.companion.value) ({ Webcam.leaveUsb(byUser = true) }) else null)
+                        }
+                        if (UsbDictation.active.value) {
+                            DashboardStatusTile("🎙", "МИКРОФОН USB", "Стоп",
+                                if (UsbDictation.sendingAudio) "Говорите" else "Подключение…",
+                                Modifier.weight(1f).fillMaxHeight(), ClockTiles.Mic,
+                                onClick = { KernelWebcam.stopAudio() })
+                        } else if (Webcam.active.value) {
+                            WebcamMicTile(Modifier.weight(1f).fillMaxHeight(), usbDb)
+                        } else DashboardStatusTile("🎙", "МИКРОФОН", if (!microphoneAllowed) "!" else if (isListening) "●" else "⊗",
                             if (!microphoneAllowed) "Разрешить доступ" else micTitle.replace('\n', ' '),
                             Modifier.weight(1f).fillMaxHeight(),
                             if (!microphoneAllowed) {
@@ -1098,15 +1222,8 @@ private fun ClockScreen(
                             })
                     }
                     Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(gap)) {
-                        DashboardStatusTile("▤", "ЗАМЕТКИ", "$noteCount", "Сохранено",
-                            Modifier.weight(1f).fillMaxHeight(), ClockTiles.Notes, onClick = onOpenSettings)
-                        DashboardStatusTile("♧", "НАПОМИНАНИЯ", "${reminders.size}",
-                            nextReminderText,
-                            Modifier.weight(1f).fillMaxHeight(), ClockTiles.Reminders,
-                            onClick = onOpenSettings)
-                        Spacer(Modifier.width(JarvisLayout.diameter.dp + gap * 2))
                         DashboardStatusTile("⏰", "БУДИЛЬНИКИ", "${alarms.size}", nextAlarmText,
-                            Modifier.weight(1f).fillMaxHeight(), ClockTiles.Alarms,
+                            Modifier.width(cameraWidth).fillMaxHeight(), ClockTiles.Alarms,
                             onClick = if (CassandraState.alarmRinging.value) onStopAlarm else onOpenSettings,
                             extra = if (CassandraState.alarmRinging.value) "Остановить" else null)
                         DashboardStatusTile("⚙", "НАСТРОЙКИ", if (accessibilityGranted) "⚙" else "!",
@@ -1144,7 +1261,7 @@ private fun ClockScreen(
     }
 }
 
-/** OLED rest screen: ONLY the clock and date move. The center starts Jarvis. Other taps restore controls. */
+/** Use the dashboard button centre independently of text metrics and the date. */
 @Composable
 private fun FloatingIdleClockScreen(
     clockMillis: Long,
@@ -1161,80 +1278,47 @@ private fun FloatingIdleClockScreen(
     // Brightness is controlled globally through Settings.System.SCREEN_BRIGHTNESS.
     // Do not dim the clock text a second time with per-pixel alpha.
     val clockTextColor = Color.White
-    val orbit = rememberInfiniteTransition(label = "idle_clock_orbit")
-    val phase by orbit.animateFloat(
-        initialValue = 0f,
-        targetValue = (2.0 * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 180_000, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "ellipse"
-    )
     BoxWithConstraints(
         Modifier.fillMaxSize().background(Color.Black).clickable(onClick = onShowActive)
     ) {
-        // Reserve a REAL 10% safe border on all four sides, including the
-        // moving block's full text bounds (not merely its centre point).
-        val safeX = maxWidth * 0.10f
-        val safeY = maxHeight * 0.10f
-        val safeWidth = maxWidth - safeX * 2f
-        val safeHeight = maxHeight - safeY * 2f
-        // Roughly 30% larger lettering than the 16 Nov baseline, but leave
-        // room for both axes of the orbit within the unchanged 10% safe border.
-        val clockWidth = (maxWidth * 0.78f).coerceAtMost(676.dp).coerceAtMost(safeWidth)
-        val clockHeight = (maxHeight * 0.72f).coerceAtMost(312.dp).coerceAtMost(safeHeight)
-        val centreX = (maxWidth - clockWidth) / 2f
-        val centreY = (maxHeight - clockHeight) / 2f
-        val radiusX = (centreX - safeX).coerceAtLeast(0.dp)
-        val radiusY = (centreY - safeY).coerceAtLeast(0.dp)
-        val x = centreX + radiusX * cos(phase)
-        val y = centreY + radiusY * sin(phase)
         val scale = LocalDensity.current.fontScale
-        val timeSize = minOf(
-            247f,
-            (clockWidth.value - 12f) / (3.0f * scale),
-            (clockHeight.value - 35f) / (1.10f * scale)
-        ).coerceAtLeast(24f)
-        Column(
-            modifier = Modifier.offset(x = x, y = y)
-                .width(clockWidth).height(clockHeight),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center
+        val gap = JarvisLayout.gap.dp
+        val meter = JarvisLayout.meterWidth.dp + gap
+        val diameter = JarvisLayout.diameter.dp
+        val separator = diameter + 18.dp
+        val available = maxWidth - meter - gap * 2 - separator
+        val timeSize = minOf(247f, available.value * 0.36f, maxHeight.value * 0.51f) / scale
+        Box(
+            Modifier.fillMaxSize().padding(gap).padding(
+                start = meter,
+                top = JarvisLayout.headerHeight.dp + gap,
+                bottom = JarvisLayout.footerHeight.dp + gap
+            ),
+            contentAlignment = Alignment.Center
         ) {
-            Text(
-                time,
-                color = clockTextColor,
-                fontFamily = FontFamily.Monospace,
-                fontSize = timeSize.sp,
-                lineHeight = (timeSize * 1.04f).sp,
-                fontWeight = FontWeight.Light,
-                maxLines = 1,
-                softWrap = false
-            )
-            Text(
-                date,
-                color = clockTextColor,
-                fontSize = 31.sp,
-                maxLines = 1,
-                softWrap = false,
-                overflow = TextOverflow.Ellipsis
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                for ((index, part) in time.split(':').withIndex()) {
+                    if (index == 1) Spacer(Modifier.width(separator))
+                    Text(part, color = clockTextColor, fontFamily = FontFamily.Monospace,
+                        fontSize = timeSize.sp, lineHeight = (timeSize * 1.04f).sp,
+                        fontWeight = FontWeight.Light, maxLines = 1, softWrap = false)
+                }
+            }
+            if (UsbDictation.ready.value) Text("Микрофон для ПК",
+                modifier = Modifier.align(Alignment.TopCenter), color = ClockTiles.Active,
+                fontSize = (14f / scale).sp)
+            JarvisButton(ready = onStartJarvis != null, starting = false,
+                onStart = onStartJarvis ?: onShowActive, passThrough = true)
         }
-        // The touch area stays fixed as the clock moves. Include the dashboard
-        // button, which is shifted by half the meter and header/footer difference.
-        if (onStartJarvis != null) {
-            Box(
-                Modifier.align(Alignment.Center)
-                    .width((JarvisLayout.diameter + JarvisLayout.meterWidth + JarvisLayout.gap).dp)
-                    .height((JarvisLayout.diameter + JarvisLayout.headerHeight - JarvisLayout.footerHeight).dp)
-                    .semantics { contentDescription = "Запустить Джарвиса" }
-                    .clickable(
-                        interactionSource = null, indication = null,
-                        role = Role.Button, onClick = onStartJarvis
-                    )
-            )
-        }
+        Text(
+            date, color = clockTextColor, fontSize = (28f / scale).sp,
+            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 34.dp, start = meter),
+            maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis
+        )
+        DeskStrip(
+            phoneModifier = Modifier.align(Alignment.TopCenter).padding(top = 6.dp),
+            pcModifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 6.dp)
+        )
     }
 }
 
@@ -1597,11 +1681,55 @@ private fun RedDeleteCircle(modifier: Modifier = Modifier, onClick: () -> Unit) 
     }
 }
 
-/** Exactly the same geometry, segment thresholds and colors as the OUT overlay. */
 @Composable
-private fun MicInputMeter(modifier: Modifier = Modifier) {
-    val level = CassandraState.micInputLevel.floatValue
-    val listening = CassandraState.isListening.value
+private fun WebcamMicTile(modifier: Modifier, usbDb: State<Int?>?) {
+    val db = usbDb?.value
+    val streaming = db != null || (!KernelWebcam.selected && Webcam.audio.value)
+    val status = when {
+        Webcam.videoOnly -> "Без звука"
+        streaming -> "Звук на ПК"
+        !Webcam.connected.value -> "Ожидание ПК"
+        Webcam.audio.value -> "Нет сигнала"
+        else -> "ПК не запросил звук"
+    }
+    FlatTile(modifier, if (streaming) ClockTiles.Mic else ClockTiles.Meter) {
+        Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.SpaceEvenly) {
+            Text("МИКРОФОН USB", color = ClockTiles.Hint, fontSize = 11.sp, lineHeight = 13.sp)
+            Text(when (db) {
+                null -> "—"
+                UsbMicMeter.SILENCE -> "−∞ дБFS"
+                else -> "$db дБFS"
+            }, color = if (streaming) ClockTiles.Active else ClockTiles.Hint,
+                fontSize = 18.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+            Text(status, color = Color.White, textAlign = TextAlign.Center,
+                lineHeight = 14.sp, fontSize = 12.sp)
+            Text("Джарвис на паузе", color = ClockTiles.Hint, textAlign = TextAlign.Center,
+                lineHeight = 13.sp, fontSize = 11.sp)
+        }
+    }
+}
+
+/** Keep the assistant input and USB output separate. */
+@Composable
+private fun MicInputMeter(modifier: Modifier, usbDb: State<Int?>?) {
+    val webcam = Webcam.active.value
+    val db = usbDb?.value
+    val level = if (webcam) db?.let { UsbMicMeter.fraction(it) } ?: 0f
+        else CassandraState.micInputLevel.floatValue
+    val listening = if (webcam) db != null else CassandraState.isListening.value || UsbDictation.active.value
+    if (BuildConfig.DEBUG && db != null) {
+        val updates = remember { intArrayOf(0, 0) }
+        androidx.compose.runtime.SideEffect {
+            updates[0]++
+            if (level >= 0.5f / 12f) updates[1]++
+        }
+        DisposableEffect(Unit) {
+            onDispose {
+                android.util.Log.i("LindaUSB", "meter cleared updates=" + updates[0] + " lit=" + updates[1])
+            }
+        }
+    }
     Column(
         modifier = modifier,
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -1623,6 +1751,6 @@ private fun MicInputMeter(modifier: Modifier = Modifier) {
             )
             Spacer(Modifier.height(3.dp))
         }
-        Text("dB", color = Color(0xFF879AAD), fontSize = 9.sp)
+        Text(if (webcam) "USB" else "dB", color = Color(0xFF879AAD), fontSize = 9.sp)
     }
 }

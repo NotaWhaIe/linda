@@ -1,0 +1,1138 @@
+--- a/drivers/usb/gadget/configfs.c
++++ b/drivers/usb/gadget/configfs.c
+@@ -1558,6 +1558,8 @@
+ 	spin_lock_irqsave(&gi->spinlock, flags);
+ 	gi->unbind = 1;
+ 	spin_unlock_irqrestore(&gi->spinlock, flags);
++	/* Drain MUSB setup calls that already captured gadget_driver. */
++	synchronize_rcu();
+ 	kfree(otg_desc[0]);
+ 	otg_desc[0] = NULL;
+ 	purge_configs_funcs(gi);
+@@ -1579,6 +1581,8 @@
+ 	int value = -EOPNOTSUPP;
+ 	struct usb_function_instance *fi;
+ 
++	if (!cdev)
++		return -ESHUTDOWN;
+ 	spin_lock_irqsave(&cdev->lock, flags);
+ 	if (!gi->connected) {
+ 		gi->connected = 1;
+@@ -1589,7 +1593,7 @@
+ 	spin_lock_irqsave(&gi->spinlock, flags);
+ 	if (gi->unbind) {
+ 		spin_unlock_irqrestore(&gi->spinlock, flags);
+-		return 0;
++		return -ESHUTDOWN;
+ 	}
+ 
+ 	list_for_each_entry(fi, &gi->available_func, cfs_list) {
+--- /dev/null
++++ b/drivers/usb/gadget/function/linda_drain.h
+@@ -0,0 +1,65 @@
++/* Lab-only. Hold ownership from before ep_queue through callback return. */
++#ifndef LINDA_DRAIN_H
++#define LINDA_DRAIN_H
++#include <linux/spinlock.h>
++#include <linux/wait.h>
++
++struct linda_drain {
++	spinlock_t lock;
++	unsigned int pending;
++	wait_queue_head_t wait;
++};
++
++static inline void linda_init(struct linda_drain *d)
++{
++	spin_lock_init(&d->lock);
++	d->pending = 0;
++	init_waitqueue_head(&d->wait);
++}
++
++static inline bool linda_idle(struct linda_drain *d)
++{
++	unsigned long flags;
++	bool idle;
++
++	spin_lock_irqsave(&d->lock, flags);
++	idle = !d->pending;
++	spin_unlock_irqrestore(&d->lock, flags);
++	return idle;
++}
++
++static inline void linda_put(struct linda_drain *d)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&d->lock, flags);
++	if (WARN_ON_ONCE(!d->pending)) {
++		spin_unlock_irqrestore(&d->lock, flags);
++		return;
++	}
++	if (!--d->pending)
++		wake_up_all(&d->wait);
++	spin_unlock_irqrestore(&d->lock, flags);
++}
++
++static inline int linda_queue(struct linda_drain *d, struct usb_ep *ep,
++			      struct usb_request *req)
++{
++	unsigned long flags;
++	int ret;
++
++	spin_lock_irqsave(&d->lock, flags);
++	++d->pending;
++	spin_unlock_irqrestore(&d->lock, flags);
++	ret = usb_ep_queue(ep, req, GFP_ATOMIC);
++	if (ret)
++		linda_put(d);
++	return ret;
++}
++
++/* Process context only. No stream lock may be held by the waiter. */
++static inline void linda_wait(struct linda_drain *d)
++{
++	wait_event(d->wait, linda_idle(d));
++}
++#endif
+--- a/drivers/usb/gadget/function/uvc.h
++++ b/drivers/usb/gadget/function/uvc.h
+@@ -56,8 +56,10 @@
+ #include <linux/usb/composite.h>
+ #include <linux/usb/gadget.h>
+ #include <linux/videodev2.h>
++#include <linux/kref.h>
+ #include <media/v4l2-fh.h>
+ #include <media/v4l2-device.h>
++#include "linda_drain.h"
+ 
+ #include "uvc_queue.h"
+ 
+@@ -122,6 +124,8 @@
+ 	__u8 *req_buffer[UVC_NUM_REQUESTS];
+ 	struct list_head req_free;
+ 	spinlock_t req_lock;
++	bool stopping;
++	struct linda_drain drain;
+ 
+ 	void (*encode) (struct usb_request *req, struct uvc_video *video,
+ 			struct uvc_buffer *buf);
+@@ -143,6 +147,11 @@
+ 
+ struct uvc_device
+ {
++	/* Configfs and the registered V4L2 node have separate lifetimes. */
++	struct kref refs;
++	bool published;
++	bool detached;
++	struct v4l2_fh *owner;
+ 	struct video_device vdev;
+ 	struct v4l2_device v4l2_dev;
+ 	enum uvc_state state;
+@@ -167,7 +176,15 @@
+ 
+ 	/* Events */
+ 	unsigned int event_length;
+-	unsigned int event_setup_out : 1;
++	bool event_setup_out;
++	spinlock_t ctrl_lock;
++	bool ctrl_busy;
++	bool ctrl_out;
++	unsigned int ctrl_length;
++	u32 setup_id;
++	u32 response_id;
++	u32 queued_id;
++	u64 setup_epoch;
+ };
+ 
+ static inline struct uvc_device *to_uvc(struct usb_function *f)
+--- a/drivers/usb/gadget/function/uvc_video.c
++++ b/drivers/usb/gadget/function/uvc_video.c
+@@ -160,7 +160,7 @@
+  * handler will restart the video stream.
+  */
+ static void
+-uvc_video_complete(struct usb_ep *ep, struct usb_request *req)
++uvc_video_finish(struct usb_ep *ep, struct usb_request *req)
+ {
+ 	struct uvc_video *video = req->context;
+ 	struct uvc_video_queue *queue = &video->queue;
+@@ -185,6 +185,10 @@
+ 	}
+ 
+ 	spin_lock_irqsave(&video->queue.irqlock, flags);
++	if (video->stopping) {
++		spin_unlock_irqrestore(&video->queue.irqlock, flags);
++		goto requeue;
++	}
+ 	buf = uvcg_queue_head(&video->queue);
+ 	if (buf == NULL) {
+ 		spin_unlock_irqrestore(&video->queue.irqlock, flags);
+@@ -193,7 +197,7 @@
+ 
+ 	video->encode(req, video, buf);
+ 
+-	if ((ret = usb_ep_queue(ep, req, GFP_ATOMIC)) < 0) {
++	if ((ret = linda_queue(&video->drain, ep, req)) < 0) {
+ 		printk(KERN_INFO "Failed to queue request (%d).\n", ret);
+ 		usb_ep_set_halt(ep);
+ 		spin_unlock_irqrestore(&video->queue.irqlock, flags);
+@@ -208,6 +212,15 @@
+ 	spin_lock_irqsave(&video->req_lock, flags);
+ 	list_add_tail(&req->list, &video->req_free);
+ 	spin_unlock_irqrestore(&video->req_lock, flags);
++}
++
++static void
++uvc_video_complete(struct usb_ep *ep, struct usb_request *req)
++{
++	struct uvc_video *video = req->context;
++
++	uvc_video_finish(ep, req);
++	linda_put(&video->drain);
+ }
+ 
+ static int
+@@ -311,7 +324,7 @@
+ 		 * request, protected by the video queue irqlock.
+ 		 */
+ 		spin_lock_irqsave(&queue->irqlock, flags);
+-		buf = uvcg_queue_head(queue);
++		buf = video->stopping ? NULL : uvcg_queue_head(queue);
+ 		if (buf == NULL) {
+ 			spin_unlock_irqrestore(&queue->irqlock, flags);
+ 			break;
+@@ -320,7 +333,7 @@
+ 		video->encode(req, video, buf);
+ 
+ 		/* Queue the USB request */
+-		ret = usb_ep_queue(video->ep, req, GFP_ATOMIC);
++		ret = linda_queue(&video->drain, video->ep, req);
+ 		if (ret < 0) {
+ 			printk(KERN_INFO "Failed to queue request (%d)\n", ret);
+ 			usb_ep_set_halt(video->ep);
+@@ -352,15 +365,25 @@
+ 	}
+ 
+ 	if (!enable) {
++		unsigned long flags;
++
++		/* Serialize the last requeue with stop. Drain outside irqlock. */
++		spin_lock_irqsave(&video->queue.irqlock, flags);
++		video->stopping = true;
++		spin_unlock_irqrestore(&video->queue.irqlock, flags);
+ 		for (i = 0; i < UVC_NUM_REQUESTS; ++i)
+ 			if (video->req[i])
+ 				usb_ep_dequeue(video->ep, video->req[i]);
+ 
++		linda_wait(&video->drain);
+ 		uvc_video_free_requests(video);
+ 		uvcg_queue_enable(&video->queue, 0);
+ 		return 0;
+ 	}
+ 
++	if (video->req_size)
++		return -EBUSY;
++	video->stopping = false;
+ 	if ((ret = uvcg_queue_enable(&video->queue, 1)) < 0)
+ 		return ret;
+ 
+@@ -383,6 +406,8 @@
+ {
+ 	INIT_LIST_HEAD(&video->req_free);
+ 	spin_lock_init(&video->req_lock);
++	linda_init(&video->drain);
++	video->stopping = true;
+ 
+ 	video->fcc = V4L2_PIX_FMT_YUYV;
+ 	video->bpp = 16;
+--- a/drivers/usb/gadget/function/f_uac2.c
++++ b/drivers/usb/gadget/function/f_uac2.c
+@@ -21,6 +21,7 @@
+ #include <sound/pcm_params.h>
+ 
+ #include "u_uac2.h"
++#include "linda_drain.h"
+ 
+ /* Keep everyone on toes */
+ #define USB_XFERS	2
+@@ -67,6 +68,7 @@
+ 
+ struct uac2_rtd_params {
+ 	struct snd_uac2_chip *uac2; /* parent chip */
++	struct linda_drain drain;
+ 	bool ep_enabled; /* if the ep is enabled */
+ 	/* Size of the ring buffer */
+ 	size_t dma_bytes;
+@@ -219,10 +221,20 @@
+ 		snd_pcm_period_elapsed(substream);
+ 	rcu_read_unlock();
+ 
+-	if (READ_ONCE(prm->ep_enabled) && usb_ep_queue(ep, req, GFP_ATOMIC))
++	if (READ_ONCE(prm->ep_enabled) && linda_queue(&prm->drain, ep, req))
+ 		dev_err(&uac2->pdev.dev, "microphone requeue failed\n");
+ 
+ 	return;
++}
++
++static void
++agdev_done(struct usb_ep *ep, struct usb_request *req)
++{
++	struct uac2_req *ur = req->context;
++	struct uac2_rtd_params *prm = ur->pp;
++
++	agdev_iso_complete(ep, req);
++	linda_put(&prm->drain);
+ }
+ 
+ static int
+@@ -763,28 +775,16 @@
+ 	__le32	dRES;
+ } __packed;
+ 
+-static inline void
+-free_ep(struct uac2_rtd_params *prm, struct usb_ep *ep)
+-{
+-	struct snd_uac2_chip *uac2 = prm->uac2;
+-	int i;
+-
++/* set_alt and disable can run in IRQ context. Retain the two requests. */
++static void free_ep(struct uac2_rtd_params *prm, struct usb_ep *ep)
++{
+ 	if (!READ_ONCE(prm->ep_enabled))
+ 		return;
+ 
+ 	WRITE_ONCE(host_capture, false);
+ 	WRITE_ONCE(prm->ep_enabled, false);
+-	/* MUSB disable aborts queued transfers before returning. */
+-	if (usb_ep_disable(ep)) {
+-		dev_err(&uac2->pdev.dev, "microphone disable failed\n");
+-		return;
+-	}
+-	for (i = 0; i < USB_XFERS; i++) {
+-		if (prm->ureq[i].req) {
+-			usb_ep_free_request(ep, prm->ureq[i].req);
+-			prm->ureq[i].req = NULL;
+-		}
+-	}
++	if (usb_ep_disable(ep))
++		dev_err(&prm->uac2->pdev.dev, "microphone disable failed\n");
+ }
+ 
+ static void set_ep_max_packet_size(const struct f_uac2_opts *uac2_opts,
+@@ -893,6 +893,7 @@
+ 		return ret;
+ 
+ 	prm = &agdev->uac2.p_prm;
++	linda_init(&prm->drain);
+ 	prm->max_psize = hs_epin_desc.wMaxPacketSize;
+ 	prm->rbuf = kzalloc(prm->max_psize * USB_XFERS, GFP_KERNEL);
+ 	if (!prm->rbuf) {
+@@ -949,6 +950,10 @@
+ 		prm = &uac2->p_prm;
+ 		free_ep(prm, ep);
+ 		agdev->as_in_alt = 0;
++		if (!alt)
++			return 0;
++		if (!linda_idle(&prm->drain))
++			return -EBUSY;
+ 		if (config_ep_by_speed(gadget, fn, ep))
+ 			return -EINVAL;
+ 		agdev->as_in_alt = alt;
+@@ -982,11 +987,6 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	if (alt == 0) {
+-		free_ep(prm, ep);
+-		return 0;
+-	}
+-
+ 	ret = usb_ep_enable(ep);
+ 	if (ret)
+ 		goto failed;
+@@ -1006,12 +1006,12 @@
+ 
+ 			req->zero = 0;
+ 			req->context = &prm->ureq[i];
+-			req->length = req_len;
+-			req->complete = agdev_iso_complete;
++			req->complete = agdev_done;
+ 			req->buf = prm->rbuf + i * prm->max_psize;
+ 		}
+ 
+-		ret = usb_ep_queue(ep, prm->ureq[i].req, GFP_ATOMIC);
++		prm->ureq[i].req->length = req_len;
++		ret = linda_queue(&prm->drain, ep, prm->ureq[i].req);
+ 		if (ret)
+ 			goto failed;
+ 	}
+@@ -1335,10 +1335,18 @@
+ {
+ 	struct audio_dev *agdev = func_to_agdev(f);
+ 	struct uac2_rtd_params *prm;
+-
++	int i;
++
++	prm = &agdev->uac2.p_prm;
++	free_ep(prm, agdev->in_ep);
++	linda_wait(&prm->drain);
++	for (i = 0; i < USB_XFERS; ++i) {
++		if (prm->ureq[i].req) {
++			usb_ep_free_request(agdev->in_ep, prm->ureq[i].req);
++			prm->ureq[i].req = NULL;
++		}
++	}
+ 	alsa_uac2_exit(agdev);
+-
+-	prm = &agdev->uac2.p_prm;
+ 	kfree(prm->rbuf);
+ 	prm->rbuf = NULL;
+ 	usb_free_all_descriptors(f);
+--- a/drivers/usb/gadget/function/uvc_v4l2.c
++++ b/drivers/usb/gadget/function/uvc_v4l2.c
+@@ -11,6 +11,7 @@
+  */
+ 
+ #include <linux/kernel.h>
++#include <linux/usb/linda_ep0.h>
+ #include <linux/device.h>
+ #include <linux/errno.h>
+ #include <linux/list.h>
+@@ -38,15 +39,44 @@
+ 	struct usb_composite_dev *cdev = uvc->func.config->cdev;
+ 	struct usb_request *req = uvc->control_req;
+ 
+-	if (data->length < 0)
+-		return usb_ep_set_halt(cdev->gadget->ep0);
+-
+-	req->length = min_t(unsigned int, uvc->event_length, data->length);
+-	req->zero = data->length < uvc->event_length;
+-
++	unsigned long flags;
++	u64 epoch;
++	int ret;
++
++	spin_lock_irqsave(&uvc->ctrl_lock, flags);
++	if (uvc->detached || !uvc->response_id ||
++	    uvc->response_id != uvc->setup_id || uvc->ctrl_busy) {
++		spin_unlock_irqrestore(&uvc->ctrl_lock, flags);
++		return -EBUSY;
++	}
++	epoch = uvc->setup_epoch;
++	uvc->queued_id = uvc->response_id;
++	uvc->response_id = 0;
++	if (data->length < 0) {
++		spin_unlock_irqrestore(&uvc->ctrl_lock, flags);
++		return linda_musb_reply(cdev->gadget->ep0, NULL, epoch);
++	}
++	if (data->length > sizeof(data->data) ||
++	    (uvc->event_setup_out && data->length != uvc->event_length)) {
++		spin_unlock_irqrestore(&uvc->ctrl_lock, flags);
++		return -EINVAL;
++	}
++	uvc->ctrl_busy = true;
++	uvc->ctrl_out = uvc->event_setup_out;
++	uvc->ctrl_length = uvc->event_length;
++	spin_unlock_irqrestore(&uvc->ctrl_lock, flags);
++
++	req->length = min_t(unsigned int, uvc->ctrl_length, data->length);
++	req->zero = data->length < uvc->ctrl_length;
+ 	memcpy(req->buf, data->data, req->length);
+-
+-	return usb_ep_queue(cdev->gadget->ep0, req, GFP_KERNEL);
++	/* Inline giveback is possible. Only video.mutex is held here. */
++	ret = linda_musb_reply(cdev->gadget->ep0, req, epoch);
++	if (ret) {
++		spin_lock_irqsave(&uvc->ctrl_lock, flags);
++		uvc->ctrl_busy = false;
++		spin_unlock_irqrestore(&uvc->ctrl_lock, flags);
++	}
++	return ret;
+ }
+ 
+ /* --------------------------------------------------------------------------
+@@ -292,13 +322,23 @@
+ 	if (handle == NULL)
+ 		return -ENOMEM;
+ 
++	mutex_lock(&uvc->video.mutex);
++	if (uvc->detached || uvc->owner) {
++		int ret = uvc->detached ? -ENODEV : -EBUSY;
++
++		mutex_unlock(&uvc->video.mutex);
++		kfree(handle);
++		return ret;
++	}
+ 	v4l2_fh_init(&handle->vfh, vdev);
+ 	v4l2_fh_add(&handle->vfh);
+ 
+ 	handle->device = &uvc->video;
+ 	file->private_data = &handle->vfh;
+ 
++	uvc->owner = &handle->vfh;
+ 	uvc_function_connect(uvc);
++	mutex_unlock(&uvc->video.mutex);
+ 	return 0;
+ }
+ 
+@@ -310,16 +350,18 @@
+ 	struct uvc_file_handle *handle = to_uvc_file_handle(file->private_data);
+ 	struct uvc_video *video = handle->device;
+ 
+-	uvc_function_disconnect(uvc);
+-
+ 	mutex_lock(&video->mutex);
+-	uvcg_video_enable(video, 0);
++	if (!uvc->detached) {
++		uvc_function_disconnect(uvc);
++		uvcg_queue_cancel(&video->queue, 0);
++		uvcg_video_enable(video, 0);
++	}
+ 	uvcg_free_buffers(&video->queue);
+-	mutex_unlock(&video->mutex);
+-
+ 	file->private_data = NULL;
+ 	v4l2_fh_del(&handle->vfh);
+ 	v4l2_fh_exit(&handle->vfh);
++	uvc->owner = NULL;
++	mutex_unlock(&video->mutex);
+ 	kfree(handle);
+ 
+ 	return 0;
+@@ -331,6 +373,9 @@
+ 	struct video_device *vdev = video_devdata(file);
+ 	struct uvc_device *uvc = video_get_drvdata(vdev);
+ 
++	/* The file pins vb2 storage. Do not invert mmap_sem / video.mutex. */
++	if (READ_ONCE(uvc->detached))
++		return -ENODEV;
+ 	return uvcg_queue_mmap(&uvc->video.queue, vma);
+ }
+ 
+@@ -340,7 +385,13 @@
+ 	struct video_device *vdev = video_devdata(file);
+ 	struct uvc_device *uvc = video_get_drvdata(vdev);
+ 
+-	return uvcg_queue_poll(&uvc->video.queue, file, wait);
++	unsigned int mask;
++
++	mutex_lock(&uvc->video.mutex);
++	mask = uvc->detached ? POLLERR | POLLHUP :
++		uvcg_queue_poll(&uvc->video.queue, file, wait);
++	mutex_unlock(&uvc->video.mutex);
++	return mask;
+ }
+ 
+ #ifndef CONFIG_MMU
+@@ -355,11 +406,56 @@
+ }
+ #endif
+ 
++/* Stock DQEVENT sleeps on navailable alone. Include teardown so even a
++ * client with no subscriptions cannot keep sleeping after unregister. */
++static long uvc_dequeue_event(struct file *file, unsigned int cmd, void *arg)
++{
++	struct v4l2_fh *fh = file->private_data;
++	struct uvc_device *uvc = video_get_drvdata(fh->vdev);
++	struct v4l2_event *event = arg;
++	unsigned long flags;
++	int ret;
++
++	for (;;) {
++		if (uvc->detached)
++			return -ENODEV;
++		ret = v4l2_event_dequeue(fh, event, 1);
++		if (ret != -ENOENT || (file->f_flags & O_NONBLOCK))
++			break;
++		mutex_unlock(&uvc->video.mutex);
++		ret = wait_event_interruptible(fh->wait,
++			READ_ONCE(fh->navailable) || READ_ONCE(uvc->detached));
++		mutex_lock(&uvc->video.mutex);
++		if (ret)
++			return ret;
++	}
++	if (!ret && event->type == UVC_EVENT_SETUP) {
++		u8 *tag = event->u.data + sizeof(struct usb_ctrlrequest);
++
++		spin_lock_irqsave(&uvc->ctrl_lock, flags);
++		memcpy(&uvc->response_id, tag, sizeof(u32));
++		memset(tag, 0, sizeof(u32));
++		spin_unlock_irqrestore(&uvc->ctrl_lock, flags);
++	}
++	return ret;
++}
++
++static long uvc_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	struct uvc_device *uvc = video_get_drvdata(video_devdata(file));
++
++	if (uvc->detached)
++		return -ENODEV;
++	if (cmd == VIDIOC_DQEVENT)
++		return video_usercopy(file, cmd, arg, uvc_dequeue_event);
++	return video_ioctl2(file, cmd, arg);
++}
++
+ struct v4l2_file_operations uvc_v4l2_fops = {
+ 	.owner		= THIS_MODULE,
+ 	.open		= uvc_v4l2_open,
+ 	.release	= uvc_v4l2_release,
+-	.unlocked_ioctl	= video_ioctl2,
++	.unlocked_ioctl	= uvc_ioctl,
+ 	.mmap		= uvc_v4l2_mmap,
+ 	.poll		= uvc_v4l2_poll,
+ #ifndef CONFIG_MMU
+--- a/drivers/usb/gadget/function/f_uvc.c
++++ b/drivers/usb/gadget/function/f_uvc.c
+@@ -32,6 +32,8 @@
+ #include "uvc_configfs.h"
+ #include "uvc_v4l2.h"
+ #include "uvc_video.h"
++#include "uvc_queue.h"
++#include <linux/usb/linda_ep0.h>
+ 
+ unsigned int uvc_gadget_trace_param;
+ 
+@@ -215,15 +217,22 @@
+ 	struct v4l2_event v4l2_event;
+ 	struct uvc_event *uvc_event = (void *)&v4l2_event.u.data;
+ 
+-	if (uvc->event_setup_out) {
+-		uvc->event_setup_out = 0;
+-
++	unsigned long flags;
++
++	spin_lock_irqsave(&uvc->ctrl_lock, flags);
++	if (!uvc->detached && uvc->ctrl_busy && uvc->ctrl_out &&
++	    uvc->queued_id == uvc->setup_id && !req->status &&
++	    uvc->setup_epoch == linda_musb_epoch() &&
++	    req->actual == uvc->ctrl_length &&
++	    req->actual <= sizeof(uvc_event->data.data)) {
+ 		memset(&v4l2_event, 0, sizeof(v4l2_event));
+ 		v4l2_event.type = UVC_EVENT_DATA;
+ 		uvc_event->data.length = req->actual;
+-		memcpy(&uvc_event->data.data, req->buf, req->actual);
++		memcpy(uvc_event->data.data, req->buf, req->actual);
+ 		v4l2_event_queue(&uvc->vdev, &v4l2_event);
+ 	}
++	uvc->ctrl_busy = false;
++	spin_unlock_irqrestore(&uvc->ctrl_lock, flags);
+ }
+ 
+ static int
+@@ -232,6 +241,8 @@
+ 	struct uvc_device *uvc = to_uvc(f);
+ 	struct v4l2_event v4l2_event;
+ 	struct uvc_event *uvc_event = (void *)&v4l2_event.u.data;
++
++	unsigned long flags;
+ 
+ 	/* printk(KERN_INFO "setup request %02x %02x value %04x index %04x %04x\n",
+ 	 *	ctrl->bRequestType, ctrl->bRequest, le16_to_cpu(ctrl->wValue),
+@@ -250,13 +261,24 @@
+ 	/* Tell the complete callback to generate an event for the next request
+ 	 * that will be enqueued by UVCIOC_SEND_RESPONSE.
+ 	 */
++	spin_lock_irqsave(&uvc->ctrl_lock, flags);
++	if (uvc->detached) {
++		spin_unlock_irqrestore(&uvc->ctrl_lock, flags);
++		return -ESHUTDOWN;
++	}
++	if (!++uvc->setup_id)
++		++uvc->setup_id;
++	uvc->setup_epoch = linda_musb_epoch();
+ 	uvc->event_setup_out = !(ctrl->bRequestType & USB_DIR_IN);
+ 	uvc->event_length = le16_to_cpu(ctrl->wLength);
+ 
+ 	memset(&v4l2_event, 0, sizeof(v4l2_event));
+ 	v4l2_event.type = UVC_EVENT_SETUP;
+ 	memcpy(&uvc_event->req, ctrl, sizeof(uvc_event->req));
++	/* Private tag removed at DQEVENT, never part of the UAPI. */
++	memcpy(v4l2_event.u.data + sizeof(*ctrl), &uvc->setup_id, sizeof(u32));
+ 	v4l2_event_queue(&uvc->vdev, &v4l2_event);
++	spin_unlock_irqrestore(&uvc->ctrl_lock, flags);
+ 
+ 	return 0;
+ }
+@@ -378,12 +400,18 @@
+ 	struct uvc_device *uvc = to_uvc(f);
+ 	struct v4l2_event v4l2_event;
+ 
++	unsigned long flags;
++
+ 	INFO(f->config->cdev, "uvc_function_disable\n");
+ 
+ 	memset(&v4l2_event, 0, sizeof(v4l2_event));
+ 	v4l2_event.type = UVC_EVENT_DISCONNECT;
+ 	v4l2_event_queue(&uvc->vdev, &v4l2_event);
+ 
++	spin_lock_irqsave(&uvc->ctrl_lock, flags);
++	++uvc->setup_id;
++	uvc->response_id = 0;
++	spin_unlock_irqrestore(&uvc->ctrl_lock, flags);
+ 	uvc->state = UVC_STATE_DISCONNECTED;
+ 
+ 	usb_ep_disable(uvc->video.ep);
+@@ -418,23 +446,41 @@
+  * USB probe and disconnect
+  */
+ 
++static void uvc_last_ref(struct kref *ref)
++{
++	kfree(container_of(ref, struct uvc_device, refs));
++}
++
++static void uvc_node_release(struct video_device *vdev)
++{
++	struct uvc_device *uvc = container_of(vdev, struct uvc_device, vdev);
++
++	kref_put(&uvc->refs, uvc_last_ref);
++}
++
+ static int
+ uvc_register_video(struct uvc_device *uvc)
+ {
+ 	struct usb_composite_dev *cdev = uvc->func.config->cdev;
+ 
+-	/* TODO reference counting. */
++	int ret;
+ 	uvc->vdev.v4l2_dev = &uvc->v4l2_dev;
+ 	uvc->vdev.fops = &uvc_v4l2_fops;
+ 	uvc->vdev.ioctl_ops = &uvc_v4l2_ioctl_ops;
+-	uvc->vdev.release = video_device_release_empty;
++	uvc->vdev.release = uvc_node_release;
+ 	uvc->vdev.vfl_dir = VFL_DIR_TX;
+ 	uvc->vdev.lock = &uvc->video.mutex;
+ 	strlcpy(uvc->vdev.name, cdev->gadget->name, sizeof(uvc->vdev.name));
+ 
+ 	video_set_drvdata(&uvc->vdev, uvc);
+ 
+-	return video_register_device(&uvc->vdev, VFL_TYPE_GRABBER, -1);
++	kref_get(&uvc->refs);
++	ret = video_register_device(&uvc->vdev, VFL_TYPE_GRABBER, -1);
++	if (ret)
++		kref_put(&uvc->refs, uvc_last_ref);
++	else
++		uvc->published = true;
++	return ret;
+ }
+ 
+ #define UVC_COPY_DESCRIPTOR(mem, dst, desc) \
+@@ -589,6 +635,12 @@
+ 	struct f_uvc_opts *opts;
+ 	int ret = -EINVAL;
+ 
++	/* Recreate the configfs link for a new generation. Never recycle
++	 * a video_device whose final release can still be outstanding. */
++	if (uvc->published)
++		return -EBUSY;
++	if (!linda_musb_epoch())
++		return -ENODEV;
+ 	INFO(cdev, "uvc_function_bind\n");
+ 
+ 	opts = fi_to_f_uvc_opts(f->fi);
+@@ -726,7 +778,8 @@
+ 	uvc->control_req->complete = uvc_function_ep0_complete;
+ 	uvc->control_req->context = uvc;
+ 
+-	if (v4l2_device_register(&cdev->gadget->dev, &uvc->v4l2_dev)) {
++	ret = v4l2_device_register(&cdev->gadget->dev, &uvc->v4l2_dev);
++	if (ret) {
+ 		printk(KERN_INFO "v4l2_device_register failed\n");
+ 		goto error;
+ 	}
+@@ -751,6 +804,8 @@
+ 	if (uvc->control_req)
+ 		usb_ep_free_request(cdev->gadget->ep0, uvc->control_req);
+ 	kfree(uvc->control_buf);
++	uvc->control_req = NULL;
++	uvc->control_buf = NULL;
+ 
+ 	usb_free_all_descriptors(f);
+ 	return ret;
+@@ -861,8 +916,10 @@
+ 	struct uvc_device *uvc = to_uvc(f);
+ 	struct f_uvc_opts *opts = container_of(f->fi, struct f_uvc_opts,
+ 					       func_inst);
++	mutex_lock(&opts->lock);
+ 	--opts->refcnt;
+-	kfree(uvc);
++	mutex_unlock(&opts->lock);
++	kref_put(&uvc->refs, uvc_last_ref);
+ }
+ 
+ static void uvc_unbind(struct usb_configuration *c, struct usb_function *f)
+@@ -872,6 +929,23 @@
+ 
+ 	INFO(cdev, "%s\n", __func__);
+ 
++	/* Core ioctl already uses video.mutex. Do not wait for close or
++	 * destroy mapped buffers here. The file retains its vdev reference. */
++	mutex_lock(&uvc->video.mutex);
++	spin_lock_irq(&uvc->ctrl_lock);
++	WRITE_ONCE(uvc->detached, true);
++	uvc->response_id = 0;
++	spin_unlock_irq(&uvc->ctrl_lock);
++	if (uvc->owner) {
++		wake_up_all(&uvc->owner->wait);
++		uvcg_queue_cancel(&uvc->video.queue, 1);
++		uvcg_video_enable(&uvc->video, 0);
++		vb2_queue_error(&uvc->video.queue.queue);
++	}
++	mutex_unlock(&uvc->video.mutex);
++
++	if (!linda_musb_retire_ep0(cdev->gadget->ep0, uvc->control_req))
++		usb_ep_dequeue(cdev->gadget->ep0, uvc->control_req);
+ 	video_unregister_device(&uvc->vdev);
+ 	v4l2_device_unregister(&uvc->v4l2_dev);
+ 
+@@ -891,6 +965,8 @@
+ 	if (uvc == NULL)
+ 		return ERR_PTR(-ENOMEM);
+ 
++	kref_init(&uvc->refs);
++	spin_lock_init(&uvc->ctrl_lock);
+ 	mutex_init(&uvc->video.mutex);
+ 	uvc->state = UVC_STATE_DISCONNECTED;
+ 	opts = fi_to_f_uvc_opts(fi);
+--- /dev/null
++++ b/include/linux/usb/linda_ep0.h
+@@ -0,0 +1,21 @@
++/* Private MT6765 built-in USB stack. Process context, after producers stop. */
++#ifndef LINDA_EP0_H
++#define LINDA_EP0_H
++#include <linux/usb/gadget.h>
++
++#if defined(CONFIG_USB_MTK_HDRC) && defined(CONFIG_USB_F_UVC)
++bool linda_musb_retire_ep0(struct usb_ep *ep, struct usb_request *req);
++u64 linda_musb_epoch(void);
++int linda_musb_reply(struct usb_ep *ep, struct usb_request *req, u64 epoch);
++#else
++static inline u64 linda_musb_epoch(void) { return 0; }
++static inline int linda_musb_reply(struct usb_ep *ep, struct usb_request *req, u64 epoch)
++{
++	return -ENODEV;
++}
++static inline bool linda_musb_retire_ep0(struct usb_ep *ep, struct usb_request *req)
++{
++	return false;
++}
++#endif
++#endif
+--- a/drivers/usb/gadget/composite.c
++++ b/drivers/usb/gadget/composite.c
+@@ -20,6 +20,7 @@
+ 
+ #include <linux/usb/composite.h>
+ #include <linux/usb/otg.h>
++#include <linux/usb/linda_ep0.h>
+ #include <asm/unaligned.h>
+ 
+ #include "u_os_desc.h"
+@@ -274,8 +275,11 @@
+ 
+ 	if (function->bind_deactivated) {
+ 		value = usb_function_deactivate(function);
+-		if (value)
++		if (value) {
++			list_del_init(&function->list);
++			function->config = NULL;
+ 			goto done;
++		}
+ 	}
+ 
+ 	/* REVISIT *require* function->bind? */
+@@ -2269,6 +2273,28 @@
+ 	return ret;
+ }
+ 
++/* Retire the entire configuration, not just one function. A deactivated
++ * gadget remembers connect requests. Forget them before enabling future
++ * profiles. Never activate a live profile in the middle of unbind. */
++static void linda_reset_deactivations(struct usb_composite_dev *cdev)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&cdev->lock, flags);
++	if (cdev->deactivations) {
++		if (cdev->gadget->deactivated) {
++			/* Deactivated: disconnect clears only the remembered bit. */
++			if (usb_gadget_disconnect(cdev->gadget) ||
++			    cdev->gadget->connected)
++				goto out;
++			usb_gadget_activate(cdev->gadget);
++		}
++		cdev->deactivations = 0;
++	}
++out:
++	spin_unlock_irqrestore(&cdev->lock, flags);
++}
++
+ void composite_dev_cleanup(struct usb_composite_dev *cdev)
+ {
+ 	struct usb_gadget_string_container *uc, *tmp;
+@@ -2278,7 +2304,8 @@
+ 		kfree(uc);
+ 	}
+ 	if (cdev->os_desc_req) {
+-		if (cdev->os_desc_pending)
++		if (!linda_musb_retire_ep0(cdev->gadget->ep0, cdev->os_desc_req) &&
++		    cdev->os_desc_pending)
+ 			usb_ep_dequeue(cdev->gadget->ep0, cdev->os_desc_req);
+ 
+ 		kfree(cdev->os_desc_req->buf);
+@@ -2287,7 +2314,8 @@
+ 		cdev->os_desc_req = NULL;
+ 	}
+ 	if (cdev->req) {
+-		if (cdev->setup_pending)
++		if (!linda_musb_retire_ep0(cdev->gadget->ep0, cdev->req) &&
++		    cdev->setup_pending)
+ 			usb_ep_dequeue(cdev->gadget->ep0, cdev->req);
+ 
+ 		kfree(cdev->req->buf);
+@@ -2295,6 +2323,7 @@
+ 		usb_ep_free_request(cdev->gadget->ep0, cdev->req);
+ 		cdev->req = NULL;
+ 	}
++	linda_reset_deactivations(cdev);
+ 	cdev->next_string_id = 0;
+ 	device_remove_file(&cdev->gadget->dev, &dev_attr_suspended);
+ }
+--- a/drivers/misc/mediatek/usb20/musb_gadget.c
++++ b/drivers/misc/mediatek/usb20/musb_gadget.c
+@@ -40,6 +40,7 @@
+ #include <linux/dma-mapping.h>
+ #include <linux/slab.h>
+ #include <linux/kfifo.h>
++#include <linux/rcupdate.h>
+ 
+ #if defined(CONFIG_USBIF_COMPLIANCE)
+ #include <linux/kthread.h>
+@@ -212,6 +213,11 @@
+ 	struct musb_request *req;
+ 	struct musb *musb;
+ 	int busy = ep->busy;
++	bool control = ep == &ep->musb->endpoints[0].ep_in;
++
++	/* Cover even the gap between removal and the completion callback. */
++	if (control)
++		rcu_read_lock();
+ 
+ 	req = to_musb_request(request);
+ 
+@@ -246,6 +252,8 @@
+ lock:
+ 	spin_lock(&musb->lock);
+ 	ep->busy = busy;
++	if (control)
++		rcu_read_unlock();
+ }
+ 
+ /* ----------------------------------------------------------------------- */
+--- a/drivers/misc/mediatek/usb20/musb_gadget_ep0.c
++++ b/drivers/misc/mediatek/usb20/musb_gadget_ep0.c
+@@ -36,6 +36,8 @@
+ #include <linux/interrupt.h>
+ 
+ #include "musb_core.h"
++#include <linux/rcupdate.h>
++#include <linux/usb/linda_ep0.h>
+ 
+ /* ep0 is always musb->endpoints[0].ep_in */
+ #define	next_ep0_request(musb)	next_in_request(&(musb)->endpoints[0])
+@@ -49,6 +51,10 @@
+  * needs to be dropped to allow reentering this driver ... like upcalls to
+  * the gadget driver, or adjusting endpoint halt status.
+  */
++
++/* The target uses a single MUSB controller. Any new SETUP invalidates
++ * delayed userspace replies, including a SETUP for another interface. */
++static atomic64_t linda_setup_epoch = ATOMIC64_INIT(1);
+ 
+ static char *decode_ep0stage(u8 stage)
+ {
+@@ -565,7 +571,7 @@
+ 	u16			count, csr;
+ 
+ 	request = next_ep0_request(musb);
+-	req = &request->request;
++	req = request ? &request->request : NULL;
+ 
+ 	/* read packet and ack; or stall because of gadget driver bug:
+ 	 * should have provided the rx buffer before setup() returned.
+@@ -688,6 +694,7 @@
+ 		le16_to_cpu(req->wIndex),
+ 		le16_to_cpu(req->wLength));
+ 
++	atomic64_inc(&linda_setup_epoch);
+ 	/* clean up any leftover transfers */
+ 	r = next_ep0_request(musb);
+ 	if (r)
+@@ -728,13 +735,15 @@
+ {
+ 	int retval;
+ 	int usb_state = 0;
++	struct usb_gadget_driver *driver = musb->gadget_driver;
+ 	/* u16 w_value = le16_to_cpu(ctrlrequest->wValue); */
+ 
+-	if (!musb->gadget_driver || !musb->softconnect)
++	if (!driver || !musb->softconnect)
+ 		return -EOPNOTSUPP;
++	rcu_read_lock();
+ 	spin_unlock(&musb->lock);
+ 
+-	retval = musb->gadget_driver->setup(&musb->g, ctrlrequest);
++	retval = driver->setup(&musb->g, ctrlrequest);
+ 
+ 	if (ctrlrequest->bRequest == USB_REQ_SET_CONFIGURATION) {
+ 		if (ctrlrequest->wValue & 0xff)
+@@ -745,6 +754,7 @@
+ 	}
+ 
+ 	spin_lock(&musb->lock);
++	rcu_read_unlock();
+ 	return retval;
+ }
+ 
+@@ -1043,7 +1053,7 @@
+ }
+ 
+ static int
+-musb_g_ep0_queue(struct usb_ep *e, struct usb_request *r, gfp_t gfp_flags)
++musb_ep0_submit(struct usb_ep *e, struct usb_request *r, u64 epoch)
+ {
+ 	struct musb_ep		*ep;
+ 	struct musb_request	*req;
+@@ -1067,6 +1077,10 @@
+ 
+ 	spin_lock_irqsave(&musb->lock, lockflags);
+ 
++	if (epoch && (epoch != atomic64_read(&linda_setup_epoch) || !musb->softconnect)) {
++		status = -ESHUTDOWN;
++		goto cleanup;
++	}
+ 	if (!musb->is_active) {
+ 		DBG(0, "ep0 request queued when usb not active\n");
+ 		status = -EINVAL;
+@@ -1091,6 +1105,12 @@
+ 		goto cleanup;
+ 	}
+ 
++	/* A rejected submission cannot remain owned by the controller. */
++	if (musb->ep0_state == MUSB_EP0_STAGE_ACKWAIT && req->request.length) {
++		status = -EINVAL;
++		goto cleanup;
++	}
++
+ 	/* add request to the list */
+ 	list_add_tail(&req->list, &ep->req_list);
+ 
+@@ -1106,15 +1126,11 @@
+ 
+ 	/* sequence #3, no-data ... issue IN status */
+ 	else if (musb->ep0_state == MUSB_EP0_STAGE_ACKWAIT) {
+-		if (req->request.length)
+-			status = -EINVAL;
+-		else {
+-			musb->ep0_state = MUSB_EP0_STAGE_STATUSIN;
+-			musb_writew(regs, MUSB_CSR0,
+-					musb->ackpend | MUSB_CSR0_P_DATAEND);
+-			musb->ackpend = 0;
+-			musb_g_ep0_giveback(ep->musb, r);
+-		}
++		musb->ep0_state = MUSB_EP0_STAGE_STATUSIN;
++		musb_writew(regs, MUSB_CSR0,
++				musb->ackpend | MUSB_CSR0_P_DATAEND);
++		musb->ackpend = 0;
++		musb_g_ep0_giveback(ep->musb, r);
+ 
+ 	/* else for sequence #2 (OUT), caller provides a buffer
+ 	 * before the next packet arrives.  deferred responses
+@@ -1130,13 +1146,18 @@
+ 	return status;
+ }
+ 
++static int musb_g_ep0_queue(struct usb_ep *e, struct usb_request *r, gfp_t flags)
++{
++	return musb_ep0_submit(e, r, 0);
++}
++
+ static int musb_g_ep0_dequeue(struct usb_ep *ep, struct usb_request *req)
+ {
+ 	/* we just won't support this */
+ 	return -EINVAL;
+ }
+ 
+-static int musb_g_ep0_halt(struct usb_ep *e, int value)
++static int musb_ep0_stall(struct usb_ep *e, int value, u64 epoch)
+ {
+ 	struct musb_ep		*ep;
+ 	struct musb		*musb;
+@@ -1156,6 +1177,10 @@
+ 
+ 	spin_lock_irqsave(&musb->lock, flags);
+ 
++	if (epoch && (epoch != atomic64_read(&linda_setup_epoch) || !musb->softconnect)) {
++		status = -ESHUTDOWN;
++		goto cleanup;
++	}
+ 	if (!list_empty(&ep->req_list)) {
+ 		status = -EBUSY;
+ 		goto cleanup;
+@@ -1194,6 +1219,11 @@
+ cleanup:
+ 	spin_unlock_irqrestore(&musb->lock, flags);
+ 	return status;
++}
++
++static int musb_g_ep0_halt(struct usb_ep *e, int value)
++{
++	return musb_ep0_stall(e, value, 0);
+ }
+ 
+ const struct usb_ep_ops musb_g_ep0_ops = {
+@@ -1205,3 +1235,42 @@
+ 	.dequeue	= musb_g_ep0_dequeue,
+ 	.set_halt	= musb_g_ep0_halt,
+ };
++
++#if defined(CONFIG_USB_MTK_HDRC) && defined(CONFIG_USB_F_UVC)
++u64 linda_musb_epoch(void)
++{
++	return atomic64_read(&linda_setup_epoch);
++}
++
++int linda_musb_reply(struct usb_ep *ep, struct usb_request *req, u64 epoch)
++{
++	if (!epoch || ep->ops != &musb_g_ep0_ops || ep->address)
++		return -ENODEV;
++	return req ? musb_ep0_submit(ep, req, epoch) :
++		musb_ep0_stall(ep, 1, epoch);
++}
++
++/*
++ * Only for teardown, with no more queue() calls for this request.
++ * ep0 has at most one entry. Never abort a different function's transfer.
++ * A completion can already be running with the list empty. The grace
++ * period pairs with musb_g_giveback(), including its nuke() path.
++ */
++bool linda_musb_retire_ep0(struct usb_ep *ep, struct usb_request *req)
++{
++	struct musb_ep *mep;
++	struct musb_request *head;
++	unsigned long flags;
++
++	if (ep->ops != &musb_g_ep0_ops)
++		return false;
++	mep = to_musb_ep(ep);
++	spin_lock_irqsave(&mep->musb->lock, flags);
++	head = next_ep0_request(mep->musb);
++	if (head && &head->request == req)
++		musb_g_giveback(mep, req, -ESHUTDOWN);
++	spin_unlock_irqrestore(&mep->musb->lock, flags);
++	synchronize_rcu();
++	return true;
++}
++#endif

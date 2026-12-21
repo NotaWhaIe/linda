@@ -1,0 +1,25 @@
+--- a/drivers/usb/gadget/composite.c
++++ b/drivers/usb/gadget/composite.c
+@@ -1589,3 +1589,5 @@
+ 
++#include "linda_winusb.h"
++
+ /*
+  * The setup() callback implements all the ep0 functionality that's
+@@ -1628,4 +1630,10 @@
+ 	gadget->ep0->driver_data = cdev;
+ 
++	value = linda_winusb(cdev, ctrl->bRequestType, ctrl->bRequest,
++			     w_value, w_index, w_length, req->buf);
++	if (value >= 0)
++		goto linda_reply;
++
++
+ 	/*
+ 	 * Don't let non-standard requests match any of the cases below
+@@ -2046,4 +2054,5 @@
+ 	}
+ 
++linda_reply:
+ 	/* respond with data transfer before status phase? */
+ 	if (value >= 0 && value != USB_GADGET_DELAYED_STATUS) {

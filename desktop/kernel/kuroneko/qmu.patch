@@ -1,0 +1,18 @@
+--- a/drivers/misc/mediatek/usb20/musb_gadget.c
++++ b/drivers/misc/mediatek/usb20/musb_gadget.c
+@@ -1624,7 +1624,14 @@
+ 
+ 	/* abort all pending DMA and requests */
+ 	nuke(musb_ep, -ESHUTDOWN);
+-	musb_ep->fifo_slots = 0;
++	/* QUE_STOP is a request. Quarantine busy banks until bus reset. */
++#ifdef CONFIG_MTK_MUSB_QMU_SUPPORT
++	if (!musb_is_qmu_stop(musb_ep->hw_ep->epnum,
++			      musb_ep->is_in ? TXQ : RXQ))
++		status = -EBUSY;
++	else
++#endif
++		musb_ep->fifo_slots = 0;
+ 
+ 	schedule_work(&musb->irq_work);
+ 

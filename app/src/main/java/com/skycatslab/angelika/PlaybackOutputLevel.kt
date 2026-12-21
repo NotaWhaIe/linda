@@ -163,22 +163,19 @@ class PlaybackOutputLevel(
             MonitorLog.add(context, "OUTPUT_PROBE_SKIPPED reason=$reason pending_or_unverified=true")
             return
         }
-        ChatGptUiMonitor.coverForProbe(context)
         try {
             val intent = context.packageManager.getLaunchIntentForPackage(ChatGptUiMonitor.TARGET)
             if (intent == null) {
                 ChatGptBridge.clearProbe(context)
-                ChatGptUiMonitor.clearProbeCover()
                 MonitorLog.add(context, "OUTPUT_PROBE_LAUNCH_UNAVAILABLE reason=$reason")
                 return
             }
             intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or
                 android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP)
             MonitorLog.add(context, "OUTPUT_PROBE_REQUEST reason=$reason timeout=$timeout")
-            context.startActivity(intent)
+            ChatGptUiMonitor.launchCovered(context, intent)
         } catch (e: Exception) {
             ChatGptBridge.clearProbe(context)
-            ChatGptUiMonitor.clearProbeCover()
             MonitorLog.add(context, "OUTPUT_PROBE_LAUNCH_FAILED reason=$reason error=${e.javaClass.simpleName}")
         }
     }

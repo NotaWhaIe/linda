@@ -1,0 +1,12 @@
+on charger
+    start jarvis_charge
+
+service jarvis_charge /system/bin/sh ${MAGISKTMP}/jarvis-charge.sh
+    class charger
+    user root
+    disabled
+    oneshot
+    seclabel u:r:magisk:s0
+
+on property:sys.boot_completed=1 && property:ro.bootmode=normal
+    rmdir /cache/jarvis-boot-attempt

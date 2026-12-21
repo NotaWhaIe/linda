@@ -77,6 +77,7 @@ internal object AssistantVoiceCommandParser {
             .map { name -> name to nameOffset(utterance, name) }
             .firstOrNull { (_, offset) -> offset >= 0 } ?: return false
         val tail = utterance.take(match.second) + utterance.drop(match.second + match.first.size)
+        if (match.second == 0 && DeskLink.command(tail) != null) return true
         if (tail.isEmpty()) return false
         val tokens = tail.toSet()
         fun stem(vararg roots: String): Boolean = tail.any { word -> roots.any { word.startsWith(it) } }
@@ -100,6 +101,12 @@ internal object AssistantVoiceCommandParser {
             (stem("уме", "навык", "функци", "возможност", "команд") ||
                 exact("можешь", "умеешь"))) return true
         return false
+    }
+
+    fun deskRequest(phrase: String, savedName: String): DeskLink.Request? {
+        val tokens = words(phrase)
+        val prefix = acceptedNames(savedName).firstOrNull { tokens.take(it.size) == it } ?: return null
+        return DeskLink.command(tokens.drop(prefix.size))
     }
 
     /** A single entry point for deciding if speech may be routed. */

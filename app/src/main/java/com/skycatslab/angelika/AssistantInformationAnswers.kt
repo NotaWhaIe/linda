@@ -81,13 +81,11 @@ internal object AssistantInformationAnswers {
             return "Сейчас включена автоматическая регулировка яркости экрана"
         }
         val raw = Settings.System.getInt(resolver, Settings.System.SCREEN_BRIGHTNESS, -1)
-        if (raw !in 0..255) return null
         val settings = AssistantClockSettingsStore.load(context)
         val day = AssistantDeviceLevels(context).isDayNow(settings)
         val saved = (if (day) settings.dayBrightnessPercent else settings.nightBrightnessPercent)
             .coerceIn(0, 100)
-        val expected = (saved * 255f / 100f).roundToInt().coerceIn(1, 255)
-        val percent = if (raw == expected) saved else (raw * 100f / 255f).roundToInt().coerceIn(0, 100)
+        val percent = BrightnessScale.of(context).percent(raw, saved) ?: return null
         MonitorLog.add(context, "DEVICE_INFO_BRIGHTNESS raw=$raw percent=$percent auto=false")
         return "Яркость экрана установлена на $percent процентов"
     }

@@ -107,7 +107,7 @@ internal class AssistantDeviceLevels(private val context: Context) {
         return saved
     }
 
-    private fun applyAudioVolume(percent: Int, mediaPercent: Int): Boolean = try {
+    private fun applyAudioVolume(percent: Int, mediaPercent: Int, fromProfile: Boolean = false): Boolean = try {
         val manager = audio
         // Voice ChatGPT implementations may use different Android stream types.
         // Change both music and voice-call, without changing speaker routing.
@@ -118,6 +118,9 @@ internal class AssistantDeviceLevels(private val context: Context) {
             val max = manager.getStreamMaxVolume(stream)
             val min = manager.getStreamMinVolume(stream) // API 28: Galaxy S8 Android 9
             val targetIndex = (desiredPercent * max / 100f).roundToInt().coerceIn(min, max)
+            // A day/night transition must not override a live Jarvis conversation.
+            if (fromProfile && stream == AudioManager.STREAM_VOICE_CALL &&
+                ChatGptUiMonitor.deferSpeakerProfile(targetIndex)) continue
             try {
                 manager.setStreamVolume(stream, targetIndex, 0)
                 val actual = manager.getStreamVolume(stream)
@@ -146,7 +149,7 @@ internal class AssistantDeviceLevels(private val context: Context) {
             val resolver = context.contentResolver
             val originalMode = Settings.System.getInt(resolver,
                 Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
-            val target = (percent * 255 / 100f).roundToInt().coerceIn(1, 255)
+            val target = BrightnessScale.of(context).raw(percent)
             val manual = Settings.System.putInt(resolver,
                 Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
             val applied = manual && Settings.System.putInt(resolver,
@@ -172,7 +175,7 @@ internal class AssistantDeviceLevels(private val context: Context) {
         if (volume != null) {
             val mediaVolume = (if (day) settings.dayMediaVolumePercent else settings.nightMediaVolumePercent)
                 ?: volume
-            applyAudioVolume(volume, mediaVolume)
+            applyAudioVolume(volume, mediaVolume, fromProfile = true)
         }
         val brightness = if (day) settings.dayBrightnessPercent else settings.nightBrightnessPercent
         if (canSetBrightness()) applyScreenBrightness(brightness)

@@ -1,0 +1,394 @@
+--- a/drivers/usb/gadget/function/f_uac2.c
++++ b/drivers/usb/gadget/function/f_uac2.c
+@@ -14,6 +14,7 @@
+ #include <linux/usb/audio.h>
+ #include <linux/usb/audio-v2.h>
+ #include <linux/platform_device.h>
++#include <linux/kref.h>
+ #include <linux/module.h>
+ 
+ #include <sound/core.h>
+@@ -125,6 +126,11 @@
+ };
+ 
+ struct audio_dev {
++	/* Configfs, the platform device and the ALSA card can retire separately. */
++	struct kref refs;
++	struct mutex dma_lock;
++	bool registered_once;
++	bool detached;
+ 	u8 ac_intf, ac_alt;
+ 	u8 as_out_intf, as_out_alt;
+ 	u8 as_in_intf, as_in_alt;
+@@ -258,6 +264,14 @@
+ 	switch (cmd) {
+ 	case SNDRV_PCM_TRIGGER_START:
+ 	case SNDRV_PCM_TRIGGER_RESUME:
++		if (READ_ONCE(uac2_to_agdev(uac2)->detached)) {
++			err = -ENODEV;
++			break;
++		}
++		if (!prm->dma_area) {
++			err = -EBADFD;
++			break;
++		}
+ 		prm->ss = substream;
+ 		break;
+ 	case SNDRV_PCM_TRIGGER_STOP:
+@@ -286,41 +300,10 @@
+ 	return bytes_to_frames(substream->runtime, READ_ONCE(prm->hw_ptr));
+ }
+ 
+-static int uac2_pcm_hw_params(struct snd_pcm_substream *substream,
+-			       struct snd_pcm_hw_params *hw_params)
+-{
+-	struct snd_uac2_chip *uac2 = snd_pcm_substream_chip(substream);
+-	struct uac2_rtd_params *prm;
+-	int err;
+-
+-	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+-		prm = &uac2->p_prm;
+-	else
+-		prm = &uac2->c_prm;
+-
+-	err = snd_pcm_lib_malloc_pages(substream,
+-					params_buffer_bytes(hw_params));
+-	if (err >= 0) {
+-		spin_lock_irq(&prm->lock);
+-		prm->dma_bytes = substream->runtime->dma_bytes;
+-		prm->dma_area = substream->runtime->dma_area;
+-		prm->period_size = params_period_bytes(hw_params);
+-		spin_unlock_irq(&prm->lock);
+-	}
+-
+-	return err;
+-}
+-
+-static int uac2_pcm_hw_free(struct snd_pcm_substream *substream)
+-{
+-	struct snd_uac2_chip *uac2 = snd_pcm_substream_chip(substream);
+-	struct uac2_rtd_params *prm;
+-
+-	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+-		prm = &uac2->p_prm;
+-	else
+-		prm = &uac2->c_prm;
+-
++/* Only the playback substream is exposed. Never wait for RCU while
++ * holding the endpoint lock. Detach must not wait for dma_lock. */
++static void uac2_quiesce_dma(struct uac2_rtd_params *prm)
++{
+ 	spin_lock_irq(&prm->lock);
+ 	prm->ss = NULL;
+ 	prm->dma_area = NULL;
+@@ -328,65 +311,69 @@
+ 	prm->period_size = 0;
+ 	spin_unlock_irq(&prm->lock);
+ 	synchronize_rcu();
+-
+-	return snd_pcm_lib_free_pages(substream);
++}
++
++static int uac2_pcm_hw_params(struct snd_pcm_substream *substream,
++			       struct snd_pcm_hw_params *hw_params)
++{
++	struct snd_uac2_chip *chip = snd_pcm_substream_chip(substream);
++	struct audio_dev *audio = uac2_to_agdev(chip);
++	struct uac2_rtd_params *prm = &chip->p_prm;
++	int err = -ENODEV;
++
++	mutex_lock(&audio->dma_lock);
++	if (READ_ONCE(audio->detached))
++		goto out;
++	/* malloc_pages can release the old buffer before returning. */
++	uac2_quiesce_dma(prm);
++	err = snd_pcm_lib_malloc_pages(substream, params_buffer_bytes(hw_params));
++	if (err < 0)
++		goto out;
++	spin_lock_irq(&prm->lock);
++	if (READ_ONCE(audio->detached)) {
++		spin_unlock_irq(&prm->lock);
++		snd_pcm_lib_free_pages(substream);
++		err = -ENODEV;
++		goto out;
++	}
++	prm->dma_bytes = substream->runtime->dma_bytes;
++	prm->dma_area = substream->runtime->dma_area;
++	prm->period_size = params_period_bytes(hw_params);
++	spin_unlock_irq(&prm->lock);
++out:
++	mutex_unlock(&audio->dma_lock);
++	return err;
++}
++
++static int uac2_pcm_hw_free(struct snd_pcm_substream *substream)
++{
++	struct snd_uac2_chip *chip = snd_pcm_substream_chip(substream);
++	struct audio_dev *audio = uac2_to_agdev(chip);
++	int err;
++
++	mutex_lock(&audio->dma_lock);
++	uac2_quiesce_dma(&chip->p_prm);
++	err = snd_pcm_lib_free_pages(substream);
++	mutex_unlock(&audio->dma_lock);
++	return err;
+ }
+ 
+ static int uac2_pcm_open(struct snd_pcm_substream *substream)
+ {
+ 	struct snd_uac2_chip *uac2 = snd_pcm_substream_chip(substream);
+ 	struct snd_pcm_runtime *runtime = substream->runtime;
+-	struct audio_dev *audio_dev;
+-	struct f_uac2_opts *opts;
+-	int p_ssize, c_ssize;
+-	int p_srate, c_srate;
+-	int p_chmask, c_chmask;
+-
+-	audio_dev = uac2_to_agdev(uac2);
+-	opts = container_of(audio_dev->func.fi, struct f_uac2_opts, func_inst);
+-	p_ssize = opts->p_ssize;
+-	c_ssize = opts->c_ssize;
+-	p_srate = opts->p_srate;
+-	c_srate = opts->c_srate;
+-	p_chmask = opts->p_chmask;
+-	c_chmask = opts->c_chmask;
+-	uac2->p_residue = 0;
+-
++
++	/* afunc_bind accepts one playback profile. Do not dereference func.fi
++	 * from ALSA callbacks: a retained file may outlive configfs. */
++	if (READ_ONCE(uac2_to_agdev(uac2)->detached) ||
++	    substream->stream != SNDRV_PCM_STREAM_PLAYBACK)
++		return -ENODEV;
+ 	runtime->hw = uac2_pcm_hardware;
+-
+-	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+-		runtime->hw.rate_min = p_srate;
+-		switch (p_ssize) {
+-		case 3:
+-			runtime->hw.formats = SNDRV_PCM_FMTBIT_S24_3LE;
+-			break;
+-		case 4:
+-			runtime->hw.formats = SNDRV_PCM_FMTBIT_S32_LE;
+-			break;
+-		default:
+-			runtime->hw.formats = SNDRV_PCM_FMTBIT_S16_LE;
+-			break;
+-		}
+-		runtime->hw.channels_min = num_channels(p_chmask);
+-		runtime->hw.period_bytes_min = 2 * uac2->p_prm.max_psize
+-						/ runtime->hw.periods_min;
+-	} else {
+-		runtime->hw.rate_min = c_srate;
+-		switch (c_ssize) {
+-		case 3:
+-			runtime->hw.formats = SNDRV_PCM_FMTBIT_S24_3LE;
+-			break;
+-		case 4:
+-			runtime->hw.formats = SNDRV_PCM_FMTBIT_S32_LE;
+-			break;
+-		default:
+-			runtime->hw.formats = SNDRV_PCM_FMTBIT_S16_LE;
+-			break;
+-		}
+-		runtime->hw.channels_min = num_channels(c_chmask);
+-		runtime->hw.period_bytes_min = 2 * uac2->c_prm.max_psize
+-						/ runtime->hw.periods_min;
+-	}
++	runtime->hw.rate_min = 48000;
++	runtime->hw.formats = SNDRV_PCM_FMTBIT_S16_LE;
++	runtime->hw.channels_min = 1;
++	runtime->hw.period_bytes_min = 2 * uac2->p_prm.max_psize
++					/ runtime->hw.periods_min;
+ 
+ 	runtime->hw.rate_max = runtime->hw.rate_min;
+ 	runtime->hw.channels_max = runtime->hw.channels_min;
+@@ -400,6 +387,13 @@
+ static int uac2_pcm_null(struct snd_pcm_substream *substream)
+ {
+ 	return 0;
++}
++
++static int uac2_prepare(struct snd_pcm_substream *substream)
++{
++	struct snd_uac2_chip *chip = snd_pcm_substream_chip(substream);
++
++	return READ_ONCE(uac2_to_agdev(chip)->detached) ? -ENODEV : 0;
+ }
+ 
+ static struct snd_pcm_ops uac2_pcm_ops = {
+@@ -410,8 +404,51 @@
+ 	.hw_free = uac2_pcm_hw_free,
+ 	.trigger = uac2_pcm_trigger,
+ 	.pointer = uac2_pcm_pointer,
+-	.prepare = uac2_pcm_null,
+-};
++	.prepare = uac2_prepare,
++};
++
++static void uac2_last_ref(struct kref *ref)
++{
++	kfree(container_of(ref, struct audio_dev, refs));
++}
++
++static void uac2_detach(struct audio_dev *audio)
++{
++	struct uac2_rtd_params *prm = &audio->uac2.p_prm;
++	unsigned long flags;
++
++	spin_lock_irqsave(&prm->lock, flags);
++	WRITE_ONCE(audio->detached, true);
++	prm->ss = NULL;
++	prm->dma_area = NULL;
++	prm->dma_bytes = 0;
++	prm->period_size = 0;
++	spin_unlock_irqrestore(&prm->lock, flags);
++}
++
++static void uac2_card_release(struct snd_card *card)
++{
++	struct audio_dev *audio = card->private_data;
++	struct device *parent = &audio->uac2.pdev.dev;
++
++	/* Called after ALSA's PCM release and device_free_all. */
++	card->private_data = NULL;
++	card->dev = &card->card_dev;
++	put_device(parent);
++	kref_put(&audio->refs, uac2_last_ref);
++}
++
++static int uac2_retire_card(struct platform_device *pdev, struct snd_card *card)
++{
++	struct snd_uac2_chip *chip = pdev_to_uac2(pdev);
++
++	uac2_detach(uac2_to_agdev(chip));
++	platform_set_drvdata(pdev, NULL);
++	chip->pcm = NULL;
++	chip->card = NULL;
++	/* May call private_free synchronously. Do not use card afterwards. */
++	return snd_card_free_when_closed(card);
++}
+ 
+ static int snd_uac2_probe(struct platform_device *pdev)
+ {
+@@ -424,6 +461,8 @@
+ 	int p_chmask, c_chmask;
+ 
+ 	audio_dev = uac2_to_agdev(uac2);
++	if (READ_ONCE(audio_dev->detached))
++		return -ENODEV;
+ 	opts = container_of(audio_dev->func.fi, struct f_uac2_opts, func_inst);
+ 	p_chmask = opts->p_chmask;
+ 	c_chmask = opts->c_chmask;
+@@ -433,6 +472,10 @@
+ 	if (err < 0)
+ 		return err;
+ 
++	kref_get(&audio_dev->refs);
++	get_device(&pdev->dev);
++	card->private_data = audio_dev;
++	card->private_free = uac2_card_release;
+ 	uac2->card = card;
+ 
+ 	/*
+@@ -466,10 +509,7 @@
+ 	}
+ 
+ snd_fail:
+-	snd_card_free(card);
+-
+-	uac2->pcm = NULL;
+-	uac2->card = NULL;
++	uac2_retire_card(pdev, card);
+ 
+ 	return err;
+ }
+@@ -479,14 +519,16 @@
+ 	struct snd_card *card = platform_get_drvdata(pdev);
+ 
+ 	if (card)
+-		return snd_card_free(card);
++		return uac2_retire_card(pdev, card);
+ 
+ 	return 0;
+ }
+ 
+ static void snd_uac2_release(struct device *dev)
+ {
+-	dev_dbg(dev, "releasing '%s'\n", dev_name(dev));
++	struct audio_dev *audio = uac2_to_agdev(pdev_to_uac2(to_platform_device(dev)));
++
++	kref_put(&audio->refs, uac2_last_ref);
+ }
+ 
+ static int alsa_uac2_init(struct audio_dev *agdev)
+@@ -508,6 +550,7 @@
+ 		return err;
+ 
+ 	/* Register snd_uac2 device */
++	kref_get(&agdev->refs);
+ 	err = platform_device_register(&uac2->pdev);
+ 	if (err) {
+ 		platform_device_put(&uac2->pdev);
+@@ -826,6 +869,8 @@
+ 	uac2_opts = container_of(fn->fi, struct f_uac2_opts, func_inst);
+ 
+ 	/* Dedicated microphone. No playback sink on the host. */
++	if (agdev->registered_once)
++		return -EBUSY;
+ 	if (uac2_opts->p_chmask != 1 || uac2_opts->c_chmask ||
+ 	    uac2_opts->p_srate != 48000 || uac2_opts->p_ssize != 2)
+ 		return -EINVAL;
+@@ -901,6 +946,7 @@
+ 		goto err;
+ 	}
+ 
++	agdev->registered_once = true;
+ 	ret = alsa_uac2_init(agdev);
+ 	if (ret)
+ 		goto err;
+@@ -1325,10 +1371,10 @@
+ 
+ 	agdev = func_to_agdev(f);
+ 	opts = container_of(f->fi, struct f_uac2_opts, func_inst);
+-	kfree(agdev);
+ 	mutex_lock(&opts->lock);
+ 	--opts->refcnt;
+ 	mutex_unlock(&opts->lock);
++	kref_put(&agdev->refs, uac2_last_ref);
+ }
+ 
+ static void afunc_unbind(struct usb_configuration *c, struct usb_function *f)
+@@ -1337,6 +1383,7 @@
+ 	struct uac2_rtd_params *prm;
+ 	int i;
+ 
++	uac2_detach(agdev);
+ 	prm = &agdev->uac2.p_prm;
+ 	free_ep(prm, agdev->in_ep);
+ 	linda_wait(&prm->drain);
+@@ -1361,6 +1408,8 @@
+ 	if (agdev == NULL)
+ 		return ERR_PTR(-ENOMEM);
+ 
++	kref_init(&agdev->refs);
++	mutex_init(&agdev->dma_lock);
+ 	opts = container_of(fi, struct f_uac2_opts, func_inst);
+ 	mutex_lock(&opts->lock);
+ 	++opts->refcnt;
+--- a/sound/core/pcm.c
++++ b/sound/core/pcm.c
+@@ -1113,6 +1113,13 @@
+ 			goto unlock;
+ 		}
+ 
++		/* The removable UAC2 bridge needs period notifications only.
++		 * A timer fd can otherwise drop the final card reference
++		 * inside snd_timer_close() under register_mutex, which is
++		 * acquired again by snd_timer_free(). */
++		if (!strcmp(pcm->card->driver, "UAC2_Gadget") &&
++		    !strcmp(pcm->id, "UAC2 PCM"))
++			continue;
+ 		for (substream = pcm->streams[cidx].substream; substream; substream = substream->next)
+ 			snd_pcm_timer_init(substream);
+ 	}

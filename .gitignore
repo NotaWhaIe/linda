@@ -13,3 +13,14 @@
 .externalNativeBuild
 .cxx
 local.properties
+
+# Local phone records, pairing and caches
+/PHONE.md
+/PHONE-HISTORY.md
+/VOICE-USB.md
+/KNOWLEDGE.md
+/BACKLOG.md
+/desktop/redmi.serial
+/.codex-memory/
+__pycache__/
+*.py[cod]

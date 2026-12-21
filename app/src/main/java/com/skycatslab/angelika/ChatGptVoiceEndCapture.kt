@@ -37,6 +37,8 @@ internal class ChatGptVoiceEndCapture(
     private val onCommand: (startMs: Long, endMs: Long) -> Unit
 ) {
     private val running = AtomicBoolean()
+    @Volatile var released = false
+        private set
     private val mainHandler = Handler(Looper.getMainLooper())
 
     fun start() {
@@ -53,6 +55,7 @@ internal class ChatGptVoiceEndCapture(
         val rate = 16_000
         val channel = AudioFormat.CHANNEL_IN_MONO
         val encoding = AudioFormat.ENCODING_PCM_16BIT
+        var ownsRecorder = false
         try {
             recognizer.use { decoder ->
                 if (!running.get()) return
@@ -64,6 +67,7 @@ internal class ChatGptVoiceEndCapture(
                     maxOf(minBuffer * 2, 8192)
                 )
                 try {
+                    ownsRecorder = true
                     check(recorder.state == AudioRecord.STATE_INITIALIZED)
                     if (!running.get()) return
                     recorder.startRecording()
@@ -76,6 +80,7 @@ internal class ChatGptVoiceEndCapture(
                     var quotationUntilMs = 0L
                     while (running.get()) {
                         val count = recorder.read(samples, 0, samples.size)
+                        if (!running.get()) break
                         check(count > 0)
                         val now = SystemClock.elapsedRealtime()
                         sampleCount += count
@@ -111,13 +116,15 @@ internal class ChatGptVoiceEndCapture(
                 } finally {
                     runCatching { recorder.stop() }
                     recorder.release()
+                    ownsRecorder = false
                 }
             }
         } catch (error: Exception) {
             MonitorLog.add(context, "VOICE_END_CAPTURE_FAILED type=${error.javaClass.simpleName}")
         } finally {
             running.set(false)
-            MonitorLog.add(context, "VOICE_END_CAPTURE_STOPPED")
+            released = !ownsRecorder
+            MonitorLog.add(context, if (released) "VOICE_END_CAPTURE_STOPPED" else "VOICE_END_CAPTURE_RELEASE_FAILED")
         }
     }
 }
