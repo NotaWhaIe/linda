@@ -4,7 +4,6 @@ import android.content.Context
 import android.media.AudioManager
 import android.provider.Settings
 import java.util.Calendar
-import kotlin.math.roundToInt
 
 /**
  * Logical levels are 0..100. Android volume indices are usually much coarser;
@@ -14,8 +13,7 @@ import kotlin.math.roundToInt
 internal class AssistantDeviceLevels(private val context: Context) {
     enum class Kind { VOLUME, BRIGHTNESS }
     data class Change(
-        val kind: Kind, val percent: Int, val isDay: Boolean,
-        val mediaPercent: Int? = null
+        val kind: Kind, val percent: Int, val isDay: Boolean
     )
 
     private val audio: AudioManager
@@ -26,29 +24,9 @@ internal class AssistantDeviceLevels(private val context: Context) {
         return settings.isDayAt(calendar.get(Calendar.HOUR_OF_DAY), calendar.get(Calendar.MINUTE))
     }
 
-    private fun currentSpeechVolumePercent(): Int {
-        val manager = audio
-        val max = manager.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)
-        return if (max > 0) (manager.getStreamVolume(AudioManager.STREAM_VOICE_CALL) * 100f / max)
-            .roundToInt().coerceIn(0, 100) else 0
-    }
-
-    private fun currentMediaVolumePercent(): Int {
-        val manager = audio
-        val max = manager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-        return if (max > 0) (manager.getStreamVolume(AudioManager.STREAM_MUSIC) * 100f / max)
-            .roundToInt().coerceIn(0, 100) else 0
-    }
-
     fun plan(action: AssistantVoiceCommandParser.Action, explicit: Int?): Change? {
         val settings = AssistantClockSettingsStore.load(context)
         val day = isDayNow(settings)
-        val volume = when (action) {
-            AssistantVoiceCommandParser.Action.VOLUME_UP,
-            AssistantVoiceCommandParser.Action.VOLUME_DOWN,
-            AssistantVoiceCommandParser.Action.VOLUME_SET -> true
-            else -> false
-        }
         val kind = when (action) {
             AssistantVoiceCommandParser.Action.VOLUME_UP,
             AssistantVoiceCommandParser.Action.VOLUME_DOWN,
@@ -58,28 +36,23 @@ internal class AssistantDeviceLevels(private val context: Context) {
             AssistantVoiceCommandParser.Action.BRIGHTNESS_SET -> Kind.BRIGHTNESS
             else -> return null
         }
-        val current = if (volume) {
-            (if (day) settings.dayVolumePercent else settings.nightVolumePercent) ?: currentSpeechVolumePercent()
-        } else {
-            if (day) settings.dayBrightnessPercent else settings.nightBrightnessPercent
+        if (kind == Kind.VOLUME) {
+            val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            val index = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
+            val target = when (action) {
+                AssistantVoiceCommandParser.Action.VOLUME_UP -> relativeVolume(index, max, true)
+                AssistantVoiceCommandParser.Action.VOLUME_DOWN -> relativeVolume(index, max, false)
+                else -> explicit?.coerceIn(0, 100) ?: return null
+            }
+            return Change(kind, target, day)
         }
+        val current = if (day) settings.dayBrightnessPercent else settings.nightBrightnessPercent
         val target = when (action) {
-            AssistantVoiceCommandParser.Action.VOLUME_UP,
             AssistantVoiceCommandParser.Action.BRIGHTNESS_UP -> nextHigherMultipleOfFive(current)
-            AssistantVoiceCommandParser.Action.VOLUME_DOWN,
             AssistantVoiceCommandParser.Action.BRIGHTNESS_DOWN -> nextLowerMultipleOfFive(current)
             else -> explicit?.coerceIn(0, 100) ?: return null
         }
-        val mediaTarget = if (kind == Kind.VOLUME) {
-            val mediaCurrent = (if (day) settings.dayMediaVolumePercent else settings.nightMediaVolumePercent)
-                ?: currentMediaVolumePercent()
-            when (action) {
-                AssistantVoiceCommandParser.Action.VOLUME_UP -> nextHigherMultipleOfFive(mediaCurrent)
-                AssistantVoiceCommandParser.Action.VOLUME_DOWN -> nextLowerMultipleOfFive(mediaCurrent)
-                else -> target // An explicit percentage aligns both streams.
-            }
-        } else null
-        return Change(kind, target, day, mediaTarget)
+        return Change(kind, target, day)
     }
 
     fun canSetBrightness(): Boolean = Settings.System.canWrite(context)
@@ -87,16 +60,16 @@ internal class AssistantDeviceLevels(private val context: Context) {
     fun apply(change: Change): Boolean {
         val settings = AssistantClockSettingsStore.load(context)
         val success = if (change.kind == Kind.VOLUME) {
-            applyAudioVolume(change.percent, change.mediaPercent ?: change.percent)
+            applyAudioVolume(change.percent)
         } else {
             applyScreenBrightness(change.percent)
         }
         if (!success) return false
         val revised = when (change.kind) {
             Kind.VOLUME -> if (change.isDay) settings.copy(
-                dayVolumePercent = change.percent, dayMediaVolumePercent = change.mediaPercent
+                dayVolumePercent = change.percent, dayMediaVolumePercent = change.percent
             ) else settings.copy(
-                nightVolumePercent = change.percent, nightMediaVolumePercent = change.mediaPercent
+                nightVolumePercent = change.percent, nightMediaVolumePercent = change.percent
             )
             Kind.BRIGHTNESS -> if (change.isDay) settings.copy(dayBrightnessPercent = change.percent)
                 else settings.copy(nightBrightnessPercent = change.percent)
@@ -107,36 +80,18 @@ internal class AssistantDeviceLevels(private val context: Context) {
         return saved
     }
 
-    private fun applyAudioVolume(percent: Int, mediaPercent: Int, fromProfile: Boolean = false): Boolean = try {
-        val manager = audio
-        // Voice ChatGPT implementations may use different Android stream types.
-        // Change both music and voice-call, without changing speaker routing.
-        val streamTypes = intArrayOf(AudioManager.STREAM_MUSIC, AudioManager.STREAM_VOICE_CALL)
-        var allApplied = true
-        for (stream in streamTypes) {
-            val desiredPercent = if (stream == AudioManager.STREAM_MUSIC) mediaPercent else percent
-            val max = manager.getStreamMaxVolume(stream)
-            val min = manager.getStreamMinVolume(stream) // API 28: Galaxy S8 Android 9
-            val targetIndex = (desiredPercent * max / 100f).roundToInt().coerceIn(min, max)
-            // A day/night transition must not override a live Jarvis conversation.
-            if (fromProfile && stream == AudioManager.STREAM_VOICE_CALL &&
-                ChatGptUiMonitor.deferSpeakerProfile(targetIndex)) continue
-            try {
-                manager.setStreamVolume(stream, targetIndex, 0)
-                val actual = manager.getStreamVolume(stream)
-                val matches = actual == targetIndex
-                allApplied = allApplied && matches
-                MonitorLog.add(context, "DEVICE_VOLUME_APPLIED stream=$stream requested=$desiredPercent " +
-                    "index=$actual/$max targetIndex=$targetIndex minIndex=$min matches=$matches")
-            } catch (e: Exception) {
-                allApplied = false
-                MonitorLog.add(context, "DEVICE_VOLUME_FAILED stream=$stream " +
-                    "error=${e.javaClass.simpleName} message=${e.message}")
-            }
+    private fun applyAudioVolume(percent: Int): Boolean = try {
+        val linked = LinkedVolume(audio, context)
+        if (!linked.phoneSpeaker() || ChatGptBridge.backgroundSessionActive(context) ||
+            ChatGptBridge.voiceLaunchRequested(context)) false
+        else {
+            val target = linked.scale.fromMedia(volumeIndex(percent, 100, 0, linked.scale.mediaMax))
+            val actual = linked.applyLevels(linked.read(), target)
+            MonitorLog.add(context, "DEVICE_VOLUME_APPLIED requested=$percent actual=$actual target=$target")
+            actual == target
         }
-        allApplied
     } catch (e: Exception) {
-        MonitorLog.add(context, "DEVICE_VOLUME_FAILED ${e.javaClass.simpleName}: ${e.message}")
+        MonitorLog.add(context, "DEVICE_VOLUME_FAILED ${e.javaClass.simpleName}")
         false
     }
 
@@ -166,25 +121,30 @@ internal class AssistantDeviceLevels(private val context: Context) {
         }
     }
 
-    /** Trigger on service startup and whenever day/night period changes.
-     * No volume profile means: preserve current hardware setting, not guess a default.
-     */
-    fun applySavedProfile(day: Boolean) {
+    /** Starting a service or saving unrelated settings must preserve the phone level. */
+    fun applySavedProfile(day: Boolean, applyVolume: Boolean) {
         val settings = AssistantClockSettingsStore.load(context)
-        val volume = if (day) settings.dayVolumePercent else settings.nightVolumePercent
-        if (volume != null) {
-            val mediaVolume = (if (day) settings.dayMediaVolumePercent else settings.nightMediaVolumePercent)
-                ?: volume
-            applyAudioVolume(volume, mediaVolume, fromProfile = true)
-        }
+        val volume = settings.volumeFor(day)?.takeIf { applyVolume }
+        val applied = volume != null && applyAudioVolume(volume)
         val brightness = if (day) settings.dayBrightnessPercent else settings.nightBrightnessPercent
         if (canSetBrightness()) applyScreenBrightness(brightness)
         else MonitorLog.add(context, "DEVICE_BRIGHTNESS_PROFILE_SKIPPED_NO_PERMISSION")
         MonitorLog.add(context, "DEVICE_PROFILE_APPLIED period=${if (day) "day" else "night"} " +
-            "volume=${volume ?: "unconfigured"} brightness=$brightness")
+            "volume=${if (applied) volume else "unchanged"} brightness=$brightness")
     }
 
     companion object {
+        fun shouldApplyVolume(previousDay: Boolean?, day: Boolean, edited: Boolean) =
+            edited || (previousDay != null && previousDay != day)
+
+        /** Skip a percentage that Android rounds back to the same hardware index. */
+        fun relativeVolume(index: Int, maximum: Int, up: Boolean): Int {
+            val current = volumeIndex(index, maximum, 0, 100)
+            val next = if (up) nextHigherMultipleOfFive(current) else nextLowerMultipleOfFive(current)
+            if (volumeIndex(next, 100, 0, maximum) != index) return next
+            return volumeIndex(index + if (up) 1 else -1, maximum, 0, 100)
+        }
+
         /** 68 -> 70; 70 -> 75; 99 -> 100; 100 -> 100. */
         fun nextHigherMultipleOfFive(current: Int): Int =
             (((current.coerceIn(0, 100) / 5) + 1) * 5).coerceAtMost(100)

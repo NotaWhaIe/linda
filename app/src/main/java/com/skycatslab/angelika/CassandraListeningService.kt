@@ -43,6 +43,7 @@ class CassandraListeningService : Service() {
         const val ACTION_START = "com.skycatslab.angelika.START_LISTENING"
         const val ACTION_START_AFTER_BOOT = "com.skycatslab.angelika.START_LISTENING_AFTER_BOOT"
         const val ACTION_RELOAD_ASSISTANT_NAME = "com.skycatslab.angelika.RELOAD_ASSISTANT_NAME"
+        const val EXTRA_VOLUME_CHANGED = "volumeChanged"
         const val ACTION_SYNC_DEVICE_PROFILES = "com.skycatslab.angelika.SYNC_DEVICE_PROFILES"
         const val ACTION_STOP_ALL = "com.skycatslab.angelika.STOP_ALL"
         const val ACTION_PAUSE = "com.skycatslab.angelika.PAUSE_LISTENING"
@@ -95,6 +96,8 @@ class CassandraListeningService : Service() {
     private lateinit var audioCaptureDiagnostic: AudioCaptureDiagnostic
     private var model: Model? = null
     private var wakeCapture: WakeAudioCapture? = null
+    internal fun ownsWakeDuplex() = !destroyed && !paused && !chatGptOwnsMicrophone &&
+        wakeCapture?.ownsLocalDuplex == true
     private var wakeLock: PowerManager.WakeLock? = null
     private var modelLoading = false
     private var listening = false
@@ -922,14 +925,19 @@ class CassandraListeningService : Service() {
     )
     private val deviceLevels by lazy { AssistantDeviceLevels(this) }
     private var lastDeviceProfileDay: Boolean? = null
+    private var refreshProfile = false
+    private var volumeEdited = false
     private val deviceProfileTimer = object : Runnable {
         override fun run() {
             if (destroyed) return
             runCatching {
                 val day = deviceLevels.isDayNow()
-                if (lastDeviceProfileDay != day) {
+                if (refreshProfile || lastDeviceProfileDay != day) {
+                    val applyVolume = AssistantDeviceLevels.shouldApplyVolume(lastDeviceProfileDay, day, volumeEdited)
                     lastDeviceProfileDay = day
-                    deviceLevels.applySavedProfile(day)
+                    refreshProfile = false
+                    volumeEdited = false
+                    deviceLevels.applySavedProfile(day, applyVolume)
                 }
             }.onFailure {
                 MonitorLog.add(this@CassandraListeningService,
@@ -1260,7 +1268,8 @@ class CassandraListeningService : Service() {
             }
             ACTION_RELOAD_ASSISTANT_NAME -> reloadAssistantName()
             ACTION_SYNC_DEVICE_PROFILES -> {
-                lastDeviceProfileDay = null
+                refreshProfile = true
+                volumeEdited = volumeEdited || intent.getLongExtra(EXTRA_VOLUME_CHANGED, 0L) == 1L
                 mainHandler.removeCallbacks(deviceProfileTimer)
                 mainHandler.post(deviceProfileTimer)
             }
@@ -1850,6 +1859,7 @@ class CassandraListeningService : Service() {
                 diagnosticSpeechText(completePhrase) + "\"")
             return
         }
+        CassandraState.lastAddressedElapsedMs.longValue = SystemClock.elapsedRealtime()
         AssistantVoiceCommandParser.deskRequest(completePhrase, name)?.let { request ->
             if (!intentPending && !commandConfirmationPending && listening && !paused) {
                 val response = DeskLink.handle(this, request)
@@ -3025,6 +3035,10 @@ class CassandraListeningService : Service() {
     }
 
     private fun openProjectVoice(manual: Boolean, standby: UsbStandby.Window? = null) {
+        if (!manual && wakeDryRun(this)) {
+            MonitorLog.add(this, "WAKE_TEST_NO_LAUNCH")
+            return
+        }
         if (Webcam.active.value || Webcam.pcReserved && standby == null || !KernelWebcam.mayLaunch(standby) ||
             standby != null && KernelWebcam.idleWindow(capturing = true) !== standby) return
         if (!AccessibilityGate.isGranted(this)) {
@@ -3079,6 +3093,7 @@ class CassandraListeningService : Service() {
         }
         ChatGptBridge.setBackgroundSession(this, false)
         ChatGptBridge.requestVoiceLaunch(this)
+        MainActivity.releaseClockCamera()
         // Show black Accessibility overlay BEFORE ChatGPT is launched so its
         // normal and loading screens are hidden too. Removed when clock returns.
         // A short Accessibility rebind can outlive this listening service.

@@ -41,6 +41,7 @@ object CassandraState {
     // Monotonic timestamp from the existing Vosk recognizer. Silence and PCM
     // microphone amplitude do not refresh it; only nonempty recognized text.
     val lastRecognizedTextElapsedMs = mutableLongStateOf(0L)
+    val lastAddressedElapsedMs = mutableLongStateOf(0L)
     val isTalking = mutableStateOf(false)
     val voiceStatus = mutableStateOf("Готов к первому разговору")
     val assistantText = mutableStateOf("")

@@ -44,32 +44,9 @@ internal object AssistantInformationAnswers {
 
     private fun currentVolume(context: Context): String? {
         val audio = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return null
-        val settings = AssistantClockSettingsStore.load(context)
-        val day = AssistantDeviceLevels(context).isDayNow(settings)
-        val savedSpeech = if (day) settings.dayVolumePercent else settings.nightVolumePercent
-        val savedMedia = if (day) settings.dayMediaVolumePercent else settings.nightMediaVolumePercent
-        val speech = streamPercent(audio, AudioManager.STREAM_VOICE_CALL, savedSpeech) ?: return null
-        val media = streamPercent(audio, AudioManager.STREAM_MUSIC, savedMedia) ?: return null
-        MonitorLog.add(context, "DEVICE_INFO_VOLUME speechPercent=$speech mediaPercent=$media")
-        return if (speech == media) {
-            "Громкость телефона установлена на $speech процентов"
-        } else {
-            "Громкость голосовых ответов $speech процентов. " +
-                "Громкость мультимедиа $media процентов"
-        }
-    }
-
-    private fun streamPercent(audio: AudioManager, stream: Int, savedPercent: Int?): Int? {
-        val maximum = audio.getStreamMaxVolume(stream)
-        if (maximum <= 0) return null
-        val index = audio.getStreamVolume(stream)
-        val actualPercent = (index * 100f / maximum).roundToInt().coerceIn(0, 100)
-        if (savedPercent == null) return actualPercent
-        // Preserve an explicit 68% if its hardware index still matches what
-        // our setter selected. Otherwise a hardware volume-key change wins.
-        val minIndex = audio.getStreamMinVolume(stream)
-        val expectedIndex = (savedPercent * maximum / 100f).roundToInt().coerceIn(minIndex, maximum)
-        return if (index == expectedIndex) savedPercent else actualPercent
+        val percent = LinkedVolume(audio, context).percent
+        MonitorLog.add(context, "DEVICE_INFO_VOLUME mediaPercent=$percent")
+        return "Громкость телефона установлена на $percent процентов"
     }
 
     private fun currentBrightness(context: Context): String? {

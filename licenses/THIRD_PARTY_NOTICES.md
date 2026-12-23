@@ -8,11 +8,16 @@ Source audited: `LindaAI(1).zip` (22 November 2026), including `app/build.gradle
 |---|---|---|---|
 | Vosk Android (`com.alphacephei:vosk-android`) | 0.3.75 | Apache-2.0 | Alpha Cephei Inc; https://github.com/alphacep/vosk-api |
 | OkHttp (`com.squareup.okhttp3:okhttp`) | 4.12.0 | Apache-2.0 | Square; https://github.com/square/okhttp |
+| TensorFlow Lite (`org.tensorflow:tensorflow-lite` and `tensorflow-lite-api`) | 2.16.1 | Apache-2.0 | TensorFlow Authors · [Maven metadata](https://repo.maven.apache.org/maven2/org/tensorflow/tensorflow-lite/2.16.1/tensorflow-lite-2.16.1.pom) |
 | AndroidX Core KTX | 1.19.0 | Apache-2.0 | Google / Android Open Source Project; https://github.com/androidx/androidx |
 | AndroidX Lifecycle Runtime KTX | 2.11.0 | Apache-2.0 | Google / Android Open Source Project |
 | AndroidX Activity Compose | 1.13.0 | Apache-2.0 | Google / Android Open Source Project |
 | AndroidX Compose UI / Graphics / Material 3 / tooling preview | BOM 2024.09.00; artifact versions are BOM-selected | Apache-2.0 | Google / Android Open Source Project |
 | Kotlin runtime | exact runtime version not verified from resolved tree | Apache-2.0 | JetBrains; https://github.com/JetBrains/kotlin |
+
+## Offline person detector
+
+The idle clock uses [EfficientDet Lite0 V1, detection_metadata_1](https://storage.googleapis.com/download.tensorflow.org/models/tflite/task_library/object_detection/android/lite-model_efficientdet_lite0_detection_metadata_1.tflite) from TensorFlow. The original model and its embedded label map are bundled unchanged as `app/src/main/assets/efficientdet_lite0.tflite`. The embedded TFLITE_METADATA states TensorFlow and [Apache License 2.0](Apache-2.0.txt). SHA-256 `2e04c53bfeac0ac2a30c057c7e2a777594ce39baaac35a92f74fb1e8c4fc4e0b`.
 
 ## Transitive dependency metadata verified separately
 

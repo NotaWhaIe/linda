@@ -90,7 +90,7 @@ class DeskTest {
             val nonce = "0123456789abcde$index"
             val stats = requireNotNull(DeskLink.parse("1000 21 31 40 54 42 $code $nonce", 1001))
             assertEquals(nonce, stats.nonce)
-            val suffix = title?.let { "    ·    Legion — $it" }.orEmpty()
+            val suffix = title?.let { "    ·    $it" }.orEmpty()
             assertEquals("CPU 21%  54 °C   GPU 31%  42 °C   RAM 40%$suffix", display.update(stats).text)
         }
     }

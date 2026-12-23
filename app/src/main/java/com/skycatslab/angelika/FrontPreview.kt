@@ -40,6 +40,10 @@ internal class FrontPreview(context: Context, val tile: Boolean = false) : Frame
     private var generation = 0
     private var camera: Camera? = null
     private var pendingStart = false
+    private var waitingForClock = false
+    private val releaseTimeout = Runnable {
+        if (waitingForClock) cameraError(IllegalStateException("Clock camera release timeout"))
+    }
     private var frameWidth = 0
     private var frameHeight = 0
     var started = false
@@ -137,7 +141,20 @@ internal class FrontPreview(context: Context, val tile: Boolean = false) : Frame
     }
 
     override fun onSurfaceTextureAvailable(surface: SurfaceTexture, w: Int, h: Int) {
-        if (camera != null || !isAttachedToWindow || !Webcam.claim(this)) return
+        if (camera != null || waitingForClock || !isAttachedToWindow || !Webcam.claim(this)) return
+        MainActivity.releaseClockCamera()
+        val ticket = generation
+        waitingForClock = ClockCamera.afterRelease {
+            if (waitingForClock && ticket == generation && texture.surfaceTexture === surface) {
+                removeCallbacks(releaseTimeout)
+                waitingForClock = false
+                onSurfaceTextureAvailable(surface, w, h)
+            }
+        }
+        if (waitingForClock) {
+            postDelayed(releaseTimeout, 3_000L)
+            return
+        }
         try {
             val info = Camera.CameraInfo()
             val rear = tile && Webcam.rear
@@ -206,6 +223,8 @@ internal class FrontPreview(context: Context, val tile: Boolean = false) : Frame
     }
 
     fun close() {
+        removeCallbacks(releaseTimeout)
+        waitingForClock = false
         lastFrameAt = 0L
         countdown(null)
         generation++

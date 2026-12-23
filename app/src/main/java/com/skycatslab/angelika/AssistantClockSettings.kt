@@ -13,15 +13,18 @@ internal data class AssistantClockSettings(
     val nightBrightnessPercent: Int = 20,
     val dayVolumePercent: Int? = 90,
     val nightVolumePercent: Int? = 20,
-    // Preserve each Android stream's starting point on relative commands.
+    // Older preferences store separate media and voice percentages.
     val dayMediaVolumePercent: Int? = 90,
     val nightMediaVolumePercent: Int? = 20,
-    val homeWeatherCity: String = "Бишкек"
+    val homeWeatherCity: String = "Бишкек",
+    val clockPresence: Boolean = false
 ) {
     val displayName: String
         get() = if (name.equals(DEFAULT_ASSISTANT_NAME, ignoreCase = true) ||
             name.equals("Jarvis", ignoreCase = true)
         ) "Jarvis" else name
+
+    fun volumeFor(day: Boolean) = if (day) dayVolumePercent else nightVolumePercent
 
     fun isDayAt(hour: Int, minute: Int): Boolean {
         val now = hour * 60 + minute
@@ -48,6 +51,7 @@ internal object AssistantClockSettingsStore {
     private const val KEY_DAY_MEDIA = "day_media_volume_percent"
     private const val KEY_NIGHT_MEDIA = "night_media_volume_percent"
     private const val KEY_WEATHER_CITY = "weather_home_city"
+    private const val KEY_PRESENCE = "clock_presence"
 
     @Synchronized
     fun load(context: Context): AssistantClockSettings {
@@ -68,6 +72,7 @@ internal object AssistantClockSettingsStore {
             prefs.edit().putString(KEY_NAME, assistantName).putBoolean(KEY_NAME_MIGRATED, true).apply()
         }
         return AssistantClockSettings(
+            clockPresence = prefs.getBoolean(KEY_PRESENCE, false),
             name = assistantName,
             dayStartMinutes = prefs.getInt(KEY_DAY, 480).coerceIn(0, 1439),
             nightStartMinutes = prefs.getInt(KEY_NIGHT, 1320).coerceIn(0, 1439),
@@ -86,6 +91,7 @@ internal object AssistantClockSettingsStore {
         val editor = context.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE).edit()
             .putString(KEY_NAME, value.name.trim().replace(Regex("\\s+"), " "))
             .putBoolean(KEY_NAME_MIGRATED, true)
+            .putBoolean(KEY_PRESENCE, value.clockPresence)
             .putInt(KEY_DAY, value.dayStartMinutes.coerceIn(0, 1439))
             .putInt(KEY_NIGHT, value.nightStartMinutes.coerceIn(0, 1439))
             .putInt(KEY_DAY_BRIGHTNESS, value.dayBrightnessPercent.coerceIn(0, 100))

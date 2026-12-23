@@ -104,6 +104,7 @@ import java.util.Locale
 /** Clock in idle mode, scrolling transcript and events during a Realtime conversation. */
 class MainActivity : ComponentActivity() {
     private val usbNotice = UsbNotice()
+    private val presence = IdlePresence(this)
     private var accessibilityGranted by mutableStateOf(false)
     private var accessibilityConnected by mutableStateOf(false)
     private var brightnessPermissionGranted by mutableStateOf(false)
@@ -118,6 +119,9 @@ class MainActivity : ComponentActivity() {
         // that could unintentionally close the ChatGPT Activity on some devices.
         private var clockRef: java.lang.ref.WeakReference<MainActivity>? = null
         internal fun clockInForeground() = clockRef?.get()?.clockResumed == true
+        internal fun releaseClockCamera() {
+            clockRef?.get()?.presence?.stop()
+        }
         internal fun canShowUsbPreview(): Boolean {
             val clock = clockRef?.get() ?: return false
             return clock.clockResumed && !clock.isFinishing && !clock.isDestroyed &&
@@ -182,16 +186,33 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
-        val direction = when (keyCode) {
+    private val linkedVolume by lazy { LinkedVolume(getSystemService(AudioManager::class.java), this) }
+    private var phoneVolumeObserver: android.content.BroadcastReceiver? = null
+    private val handledVolumeKeys = mutableSetOf<Int>()
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val direction = when (event.keyCode) {
             KeyEvent.KEYCODE_VOLUME_UP -> AudioManager.ADJUST_RAISE
             KeyEvent.KEYCODE_VOLUME_DOWN -> AudioManager.ADJUST_LOWER
-            else -> return super.onKeyDown(keyCode, event)
+            else -> return super.dispatchKeyEvent(event)
         }
-        return ChatGptUiMonitor.adjustVoiceVolume(direction) || super.onKeyDown(keyCode, event)
+        if (event.action == KeyEvent.ACTION_UP && handledVolumeKeys.remove(event.keyCode)) return true
+        if (event.action == KeyEvent.ACTION_DOWN && clockResumed && hasWindowFocus()) {
+            val handled = ChatGptUiMonitor.adjustVoiceVolume(direction, physical = true) ||
+                (!ChatGptBridge.backgroundSessionActive(this) && !ChatGptBridge.voiceLaunchRequested(this) &&
+                    runCatching { linkedVolume.idleKey(direction) }.getOrDefault(false))
+            if (handled) {
+                if (presence.dark) presence.wake()
+                handledVolumeKeys.add(event.keyCode)
+                return true
+            }
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     override fun onDestroy() {
+        phoneVolumeObserver?.let { unregisterReceiver(it) }
+        presence.stop()
         if (clockRef?.get() === this) clockRef = null
         super.onDestroy()
     }
@@ -200,6 +221,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         usbNotice.resume(this)
         clockResumed = true
+        runCatching { linkedVolume.observePhone() }
         brightnessPermissionGranted = BrightnessProbeDimmer.canDim(this)
         BrightnessProbeDimmer.restore(this, "CLOCK_RESUMED")
         val pendingBrightness = pendingVoiceBrightnessChange
@@ -234,11 +256,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) presence.stop()
         if (hasFocus) ChatGptUiMonitor.tryClockReturn(this)
         if (!hasFocus && Webcam.pcReserved && clockResumed) Webcam.pauseMedia()
     }
 
     override fun onPause() {
+        presence.stop()
         usbNotice.pause(this)
         clockResumed = false
         if (!Webcam.pauseForUsb()) {
@@ -325,6 +349,12 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         clockRef = java.lang.ref.WeakReference(this)
+        phoneVolumeObserver = runCatching {
+            LinkedVolume.observe(this) {
+                runCatching { linkedVolume.observePhone() }
+                LinkedVolume.revision.intValue++
+            }
+        }.getOrNull()
         // A deliberate user launch re-enables the ChatGPT automation.
         ExitControl.setStopped(this, false)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -398,7 +428,11 @@ class MainActivity : ComponentActivity() {
                 if (alertEventMs > 0L) MonitorLog.add(this@MainActivity,
                     "DASHBOARD_ALERT_RECEIVED event=$alertEventName elapsedMs=$alertEventMs")
             }
-            val recognizedTextMs = CassandraState.lastRecognizedTextElapsedMs.longValue
+            // Ambient Vosk partials must not keep an empty desk lit.
+            val detectPerson = assistantSettings.clockPresence &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+            val recognizedTextMs = if (detectPerson) CassandraState.lastAddressedElapsedMs.longValue
+                else CassandraState.lastRecognizedTextElapsedMs.longValue
             AngelikaTheme(darkTheme = true, dynamicColor = false) {
                 if (CassandraState.isTalking.value || CassandraState.showConversationLog.value) {
                     ConversationDebugScreen(
@@ -436,10 +470,13 @@ class MainActivity : ComponentActivity() {
                             // X is the single commit point for every editable setting.
                             if (AssistantClockSettingsStore.save(this, updated)) {
                                 val nameChanged = updated.name != assistantSettings.name
+                                val day = AssistantDeviceLevels(this).isDayNow(updated)
+                                val volumeChanged = updated.volumeFor(day) != assistantSettings.volumeFor(day)
                                 assistantSettings = updated
                                 showSettings = false
                                 if (CassandraState.serviceActive.value) {
-                                    sendServiceAction(CassandraListeningService.ACTION_SYNC_DEVICE_PROFILES)
+                                    sendServiceAction(CassandraListeningService.ACTION_SYNC_DEVICE_PROFILES,
+                                        CassandraListeningService.EXTRA_VOLUME_CHANGED to if (volumeChanged) 1L else 0L)
                                 }
                                 if (nameChanged && CassandraState.serviceActive.value) {
                                     sendServiceAction(CassandraListeningService.ACTION_RELOAD_ASSISTANT_NAME)
@@ -450,8 +487,7 @@ class MainActivity : ComponentActivity() {
                         }
                     )
                 } else {
-                    // With or without Vosk listening, keep the OLED rest screen free
-                    // from stationary controls. A touch returns to the full dashboard.
+                    // A touch on the visible idle clock returns to the dashboard.
                     // Until permissions are granted, leave the active UI accessible.
                     val idleScreen = !BuildConfig.USB_VIDEO_TEST && !Webcam.active.value && !UsbDictation.active.value && !CassandraState.alarmRinging.value &&
                         CassandraState.reminderVisibleId.longValue < 0L &&
@@ -482,8 +518,21 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     if (idleScreen) {
-                        ProximityWake { if (clockResumed) manualWakeAt = SystemClock.elapsedRealtime() }
-                        FloatingIdleClockScreen(
+                        if (detectPerson && !jarvisStarting) {
+                            DisposableEffect(Unit) { onDispose { presence.stop() } }
+                            androidx.compose.runtime.SideEffect { if (clockResumed) presence.poll() }
+                        }
+                        ProximityWake {
+                            if (clockResumed) {
+                                if (presence.dark) presence.wake() else manualWakeAt = SystemClock.elapsedRealtime()
+                            }
+                        }
+                        if (presence.dark) {
+                            // No invisible controls. First touch restores only the clock.
+                            Box(Modifier.fillMaxSize().background(Color.Black)
+                                .semantics { contentDescription = "Показать часы" }
+                                .clickable { presence.wake() })
+                        } else FloatingIdleClockScreen(
                             onStartJarvis = if (jarvisReady) startJarvis else null,
                             clockMillis = clockMillis,
                             onShowActive = { manualWakeAt = SystemClock.elapsedRealtime() }
@@ -1383,6 +1432,11 @@ private fun AssistantSettingsScreen(
         AssistantReminderStore.load(context).sortedBy { it.deadlineMs }
     }
     var name by remember(current) { mutableStateOf(current.name) }
+    var clockPresence by remember(current) { mutableStateOf(current.clockPresence) }
+    val cameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        clockPresence = granted
+        if (!granted) Toast.makeText(context, "Для этой функции нужен доступ к камере", Toast.LENGTH_LONG).show()
+    }
     var dayStart by remember(current) { mutableStateOf(current.dayStartMinutes) }
     var nightStart by remember(current) { mutableStateOf(current.nightStartMinutes) }
     var dayBrightness by remember(current) { mutableStateOf(current.dayBrightnessPercent.toString()) }
@@ -1420,6 +1474,7 @@ private fun AssistantSettingsScreen(
                     if (valid) {
                         onClose(
                             current.copy(
+                                clockPresence = clockPresence,
                                 name = name.trim().replace(Regex("\\s+"), " "),
                                 dayStartMinutes = dayStart,
                                 nightStartMinutes = nightStart,
@@ -1463,6 +1518,18 @@ private fun AssistantSettingsScreen(
                     Text("↗  Открыть ChatGPT", color = Color.White,
                         fontSize = 19.sp, fontWeight = FontWeight.Medium)
                 }
+            }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                    Text("Гасить часы, когда никого нет", color = Color.White, fontSize = 18.sp)
+                    Text("Фронтальная камера ищет фигуру на телефоне. Кадры не сохраняются и не передаются. " +
+                        "В темноте коснитесь экрана.", color = ClockTiles.Hint, fontSize = 13.sp)
+                }
+                androidx.compose.material3.Switch(checked = clockPresence, onCheckedChange = { enabled ->
+                    if (enabled && ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) !=
+                        PackageManager.PERMISSION_GRANTED) cameraPermission.launch(Manifest.permission.CAMERA)
+                    else clockPresence = enabled
+                }, modifier = Modifier.semantics { contentDescription = "Гасить часы по присутствию" })
             }
             Row(
                 modifier = Modifier.fillMaxWidth(),

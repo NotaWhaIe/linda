@@ -152,16 +152,84 @@ class WakeAudioCapture(
 
     val audioSessionId: Int get() = recorder?.audioSessionId ?: 0
     val active: Boolean get() = running.get()
+    internal val ownsLocalDuplex: Boolean
+        get() {
+            val rec = recorder ?: return false
+            return active && localAudioModeOwned && rec.recordingState == AudioRecord.RECORDSTATE_RECORDING &&
+                (android.os.Build.VERSION.SDK_INT < 29 ||
+                    runCatching { rec.activeRecordingConfiguration?.isClientSilenced == false }.getOrDefault(false))
+        }
     private val startupMute = UsbMicRoute()
     @Volatile private var dictation: UsbMicRoute? = null
 
-    private class NameAudio(val window: UsbStandby.Window, val generation: Long, val serial: Long, val data: ByteArray)
+    private class NameAudio(val window: UsbStandby.Window, val generation: Long, val serial: Long, val data: ByteArray) {
+        val endMs = android.os.SystemClock.elapsedRealtime()
+    }
     private val nameAudio = LinkedBlockingQueue<NameAudio>(6)
     private var nameThread: Thread? = null
+    private val playback = PlaybackReference(context)
+    private val verifying = AtomicBoolean()
+    @Volatile private var discontinuity = 0L
+
+    private val verifierLock = Any()
+
+    private fun verifyName(pcm: ByteArray, endMs: Long, name: String, region: WakeRegion,
+                           current: () -> Boolean, accepted: () -> Unit) {
+        if (!verifying.compareAndSet(false, true)) return
+        val testing = wakeDryRun(context)
+        val gap = discontinuity
+        val reference = playback.snapshot(endMs)
+        fun valid() = running.get() && gap == discontinuity && current() &&
+            android.os.SystemClock.elapsedRealtime() - endMs in 0..4000L
+        Thread({
+            try {
+                if (!valid()) return@Thread
+                val similarity = playback.match(reference, pcm, endMs, region)
+                val score = similarity?.let { (it * 100).toInt() } ?: -1
+                if (similarity != null && similarity >= PlaybackMatch.ECHO_THRESHOLD) {
+                    val ms = android.os.SystemClock.elapsedRealtime() - endMs
+                    MonitorLog.add(context, "WAKE_REJECT_PLAYBACK match=$score delayMs=$ms")
+                    return@Thread
+                }
+                if (!valid()) return@Thread
+                val clip = region.padded(pcm)
+                // Capture the model reference before stop() can release its native handle.
+                val full = synchronized(verifierLock) {
+                    if (!running.get()) return@Thread
+                    Recognizer(model, SAMPLE_RATE.toFloat())
+                }
+                val result = full.use {
+                    it.setWords(true)
+                    it.acceptWaveForm(clip, clip.size)
+                    JSONObject(it.finalResult)
+                }
+                if (!valid()) return@Thread
+                val words = result.optJSONArray("result")
+                if (words == null || words.length() == 0 ||
+                    !AssistantVoiceCommandParser.isBareName(result.optString("text"), name)) {
+                    MonitorLog.add(context, "WAKE_REJECT_FULL match=$score")
+                    return@Thread
+                }
+                val ms = android.os.SystemClock.elapsedRealtime() - endMs
+                if (!valid()) return@Thread
+                val event = when {
+                    testing || wakeDryRun(context) -> "WAKE_TEST_PASS"
+                    else -> "WAKE_VERIFIED"
+                }
+                MonitorLog.add(context, "$event match=$score delayMs=$ms")
+                if (event == "WAKE_VERIFIED") main.post { if (valid() && !wakeDryRun(context)) accepted() }
+            } catch (_: Exception) {
+                if (running.get()) MonitorLog.add(context, "WAKE_VERIFY_FAILED")
+            } finally {
+                verifying.set(false)
+            }
+        }, "LindaVerifyName").apply { start() }
+    }
 
     // The USB reader never waits for Vosk. Only a final, standalone name can leave this thread.
     internal fun listenForUsbName(onName: (UsbStandby.Window) -> Unit) {
         if (nameThread != null) return
+        playback.start()
         nameThread = Thread({
             try {
                 val name = AssistantClockSettingsStore.load(context).name
@@ -175,6 +243,8 @@ class WakeAudioCapture(
                     var previous: UsbStandby.Window? = null
                     var generation = -1L
                     var expected = 0L
+                    var fedChunks = 0L
+                    val recent = ArrayDeque<ByteArray>()
                     fun current(window: UsbStandby.Window, ticket: Long) =
                         running.get() && streamGeneration == ticket && dictation?.ticket == null &&
                             KernelWebcam.idleWindow(capturing = true) === window
@@ -183,6 +253,7 @@ class WakeAudioCapture(
                         if (part == null || !current(part.window, part.generation)) {
                             if (previous != null && !current(previous, generation)) {
                                 decoder.reset()
+                                recent.clear()
                                 previous = null
                             }
                             continue
@@ -190,13 +261,19 @@ class WakeAudioCapture(
                         val window = part.window
                         val ticket = part.generation
                         if (previous !== window || generation != ticket || expected != part.serial) {
+                            recent.clear()
                             decoder.reset()
                             previous = window
                             generation = ticket
                             MonitorLog.add(context, "USB_NAME_ARMED")
                         }
                         expected = part.serial + 1
+                        recent.addLast(part.data)
+                        while (recent.size > 30) recent.removeFirst()
+                        fedChunks++
                         if (!decoder.acceptWaveForm(part.data, part.data.size)) continue
+                        val utterance = recent.toList()
+                        recent.clear()
                         val result = JSONObject(decoder.result)
                         val phrase = result.optString("text")
                         if (phrase.isBlank() || !current(window, ticket)) continue
@@ -212,7 +289,16 @@ class WakeAudioCapture(
                             if (name.equals("Джарвис", true)) MonitorLog.add(context, "USB_NAME_REJECTED weak_or_short")
                             continue
                         }
-                        main.post { if (current(window, ticket)) onName(window) }
+                        val region = WakeRegion.locate(fedChunks, utterance.size * 5,
+                            words.getJSONObject(0).getDouble("start"),
+                            words.getJSONObject(words.length()-1).getDouble("end"))
+                        if (region == null) {
+                            MonitorLog.add(context, "WAKE_REJECT_TIMING")
+                            continue
+                        }
+                        val pcm = ByteArray(utterance.size * CHUNK_BYTES)
+                        utterance.forEachIndexed { index, chunk -> chunk.copyInto(pcm, index * CHUNK_BYTES) }
+                        verifyName(pcm, part.endMs, name, region, { current(window, ticket) }) { onName(window) }
                     }
                 }
             } catch (e: Exception) {
@@ -381,13 +467,14 @@ class WakeAudioCapture(
     }
 
     fun stop() {
-        if (!running.compareAndSet(true, false)) return
+        synchronized(verifierLock) { if (!running.compareAndSet(true, false)) return }
         synchronized(lock) { streamConsumer = null; streamGeneration++; sendQueue.clear() }
         runCatching { recorder?.stop() }
         recordingThread?.join(1000L)
         nameAudio.clear()
         nameThread?.join(1000L)
         nameThread = null
+        playback.close()
         streamingThread?.join(500L)
         recordingThread = null
         streamingThread = null
@@ -462,6 +549,7 @@ class WakeAudioCapture(
                             if (nameBytes == nameBuffer.size) {
                                 nameBytes = 0
                                 if (!nameAudio.offer(NameAudio(window, ticket, nameSerial++, nameBuffer.copyOf()))) {
+                                    discontinuity++
                                     nameAudio.clear()
                                 }
                             }

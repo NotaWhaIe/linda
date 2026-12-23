@@ -56,10 +56,51 @@ internal class DeskLoadDisplay {
             stats.gpu?.let { metric("GPU", it, last?.gpu) }
             if (stats.gpu != null) temperature(stats.gpuTemp, 80, 87)
             metric("RAM", stats.ram, last?.ram)
-            stats.mode?.let { append("    ·    Legion — ${it.title}") }
+            stats.mode?.let { append("    ·    ${it.title}") }
         }
         return label
     }
+}
+
+/** ACC can pause charging while USB stays online. Use the battery's net current
+ * when available. The small dead band ignores fluctuations around zero. */
+internal fun batteryMode(plugged: Int, status: Int, microamps: Int?, controller: Int? = null): String {
+    if (plugged == 0) return "От АКБ"
+    // A real zero from the controller is distinct from a missing Android reading.
+    val current = controller ?: microamps.takeUnless { it == Int.MIN_VALUE || it == 0 }
+    if (plugged > 0 && current != null) {
+        return when {
+            current > 20_000 -> "Заряжается"
+            current < -20_000 -> "Разряжается"
+            else -> "Питается от сети"
+        }
+    }
+    return when (status) {
+        BatteryManager.BATTERY_STATUS_CHARGING -> "Заряжается"
+        BatteryManager.BATTERY_STATUS_DISCHARGING -> "Разряжается"
+        BatteryManager.BATTERY_STATUS_FULL -> "Заряжена"
+        BatteryManager.BATTERY_STATUS_NOT_CHARGING -> "Не заряжается"
+        else -> "АКБ"
+    }
+}
+
+private suspend fun Context.batteryLabel(sensor: ClockBatteryCurrent): String {
+    val battery = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+    val plugged = battery?.getIntExtra(BatteryManager.EXTRA_PLUGGED, -1) ?: -1
+    val measured = sensor.read(plugged)
+    if (battery == null) return ""
+    val level = battery.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+    val temp = battery.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -999)
+    val parts = mutableListOf<String>()
+    if (level in 0..100) {
+        val status = battery.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN)
+        val androidCurrent = if (measured != null) null else runCatching {
+            getSystemService(BatteryManager::class.java).getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
+        }.getOrNull()
+        parts.add("${batteryMode(plugged, status, androidCurrent, measured)} $level%")
+    }
+    if (temp != -999) parts.add(String.format(Locale.ROOT, "%.1f °C", temp / 10f))
+    return parts.joinToString("    ·    ")
 }
 
 @Composable
@@ -67,21 +108,26 @@ internal fun DeskStrip(phoneModifier: Modifier, pcModifier: Modifier) {
     val context = LocalContext.current.applicationContext
     val lines by produceState("" to AnnotatedString(""), context) {
         val display = DeskLoadDisplay()
-        while (true) {
-            value = withContext(Dispatchers.IO) {
-                val battery = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-                val level = battery?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
-                val temp = battery?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -999) ?: -999
-                val parts = mutableListOf<String>()
-                if (level in 0..100) parts.add("АКБ $level%")
-                if (temp != -999) parts.add(String.format(Locale.ROOT, "%.1f °C", temp / 10f))
-                val load = display.update(DeskLink.read(context))
-                parts.joinToString("    ·    ") to load
+        withContext(Dispatchers.IO) {
+            ClockBatteryCurrent().use { sensor ->
+                while (true) {
+                    value = context.batteryLabel(sensor) to display.update(DeskLink.read(context))
+                    delay(5000)
+                }
             }
-            delay(5000)
         }
     }
-    Text(lines.first, phoneModifier, color = Color(0xFF92C9D9), fontSize = 14.sp, maxLines = 1)
+    val volume = remember(context) { LinkedVolume(context.getSystemService(android.media.AudioManager::class.java), context) }
+    val sound by produceState("", volume, LinkedVolume.revision.intValue) {
+        while (true) {
+            val percent = volume.percent
+            value = speakerLabel(percent, volume.gain)
+            delay(1500L)
+        }
+    }
+    val fontScale = androidx.compose.ui.platform.LocalDensity.current.fontScale
+    Text(lines.first + "    ·    " + sound, phoneModifier, color = Color(0xFF92C9D9),
+        fontSize = (14f / fontScale).sp, maxLines = 1, softWrap = false)
     Text(lines.second, pcModifier, color = Color(0xFF92C9D9), fontSize = 14.sp, maxLines = 1)
 }
 

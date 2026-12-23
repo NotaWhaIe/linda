@@ -329,10 +329,103 @@ class ChatGptUiMonitor : AccessibilityService() {
     private var knownMicMuted: Boolean? = null
     private var voiceVolume: JarvisVolume? = null
 
-    private fun updateVoiceVolume(direction: Int? = null): Boolean {
-        if (!voiceObserved || !confirmedInCurrentLaunch || activeVoiceSince == 0L ||
-            nativeEnd || endButtonPending || leavingVoice || waitingForClockResume) return false
-        return voiceVolume?.update(SystemClock.elapsedRealtime() - activeVoiceSince, direction) == true
+    private fun volumePanelActive() =
+        voiceObserved && confirmedInCurrentLaunch && activeVoiceSince > 0L && !nativeEnd &&
+            !endButtonPending && !leavingVoice && !waitingForClockResume && !pcRecovery &&
+            !panelEnd && !autoEndPending && transfer == null && voiceEndOverlay?.isShown == true &&
+            (chatGptForeground || MainActivity.clockInForeground()) && managedCall() && screenAvailable()
+
+    private fun updateVoiceVolume(direction: Int? = null, announce: Boolean = false,
+                                  physical: Boolean = false): Boolean {
+        val volume = voiceVolume
+        if (volume == null || !volumePanelActive()) {
+            pauseVolume()
+            return false
+        }
+        // Linda handles its own window. Filter only when the managed ChatGPT window has focus.
+        filterVolumeKeys(volumeWindowFocused && chatGptForeground && !MainActivity.clockInForeground() &&
+            runCatching { volume.onSpeaker() }.getOrDefault(false))
+        return volume.update(SystemClock.elapsedRealtime() - activeVoiceSince, direction, announce, physical)
+    }
+
+    // Only while the managed panel is active. In USB mode ChatGPT may have key focus.
+    private var volumeObserver: BroadcastReceiver? = null
+    private var filteringVolume = false
+    private var volumeWindowId = -1
+    private var volumeWindowFocused = false
+    private val heldVolume = VolumeHold()
+    private val repeatVolume = object : Runnable {
+        override fun run() {
+            val direction = heldVolume.repeatStep() ?: return
+            if (filteringVolume && volumeWindowFocused && updateVoiceVolume(direction, physical = true)) {
+                mainHandler.postDelayed(this, 100L)
+            }
+        }
+    }
+
+    // Read window metadata on focus changes, never request the ChatGPT view tree on a key press.
+    private fun refreshVolumeFocus() {
+        volumeWindowFocused = volumeWindowId >= 0 && chatGptForeground && !MainActivity.clockInForeground() &&
+            runCatching { windows.any { it.id == volumeWindowId && it.isFocused } }.getOrDefault(false)
+        if (!volumeWindowFocused) filterVolumeKeys(false)
+    }
+
+    private val outputChange = object : android.media.AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(devices: Array<out android.media.AudioDeviceInfo>) {
+            if (devices.any { it.isSink && LinkedVolume.externalType(it.type) }) {
+                voiceVolume?.externalOutput()
+                filterVolumeKeys(false)
+            }
+        }
+
+        override fun onAudioDevicesRemoved(devices: Array<out android.media.AudioDeviceInfo>) {
+            if (devices.any { it.isSink }) updateVoiceVolume()
+        }
+    }
+
+    private fun pauseVolume() {
+        filterVolumeKeys(false)
+        voiceVolume?.stopBoost()
+    }
+
+    private fun filterVolumeKeys(enable: Boolean) {
+        if (!enable) {
+            heldVolume.cancel()
+            mainHandler.removeCallbacks(repeatVolume)
+        }
+        if (filteringVolume == enable) return
+        val flag = android.accessibilityservice.AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS
+        runCatching {
+            val info = checkNotNull(serviceInfo)
+            info.flags = if (enable) info.flags or flag else info.flags and flag.inv()
+            serviceInfo = info
+            check((checkNotNull(serviceInfo).flags and flag != 0) == enable)
+            filteringVolume = enable
+            MonitorLog.add(this, "VOICE_KEYS_FILTER enabled=$enable")
+        }.onFailure {
+            MonitorLog.add(this, "VOICE_KEYS_FAILED enable=$enable ${it.javaClass.simpleName}")
+        }
+    }
+
+    override fun onKeyEvent(event: android.view.KeyEvent): Boolean {
+        val direction = when (event.keyCode) {
+            android.view.KeyEvent.KEYCODE_VOLUME_UP -> AudioManager.ADJUST_RAISE
+            android.view.KeyEvent.KEYCODE_VOLUME_DOWN -> AudioManager.ADJUST_LOWER
+            else -> return false
+        }
+        if (event.action == android.view.KeyEvent.ACTION_UP) {
+            if (!heldVolume.release(direction)) return false
+            mainHandler.removeCallbacks(repeatVolume)
+            return true
+        }
+        if (!filteringVolume || !volumeWindowFocused || event.action != android.view.KeyEvent.ACTION_DOWN ||
+            SystemClock.uptimeMillis() - event.eventTime > 350L) return false
+        if (event.repeatCount > 0) return heldVolume.direction == direction
+        if (!updateVoiceVolume(direction, physical = true)) return false
+        mainHandler.removeCallbacks(repeatVolume)
+        heldVolume.start(direction, voiceVolume?.repeatLimit ?: 0)
+        mainHandler.postDelayed(repeatVolume, android.view.ViewConfiguration.getKeyRepeatTimeout().toLong())
+        return true
     }
     private val overlayClockUpdater = object : Runnable {
         override fun run() {
@@ -356,6 +449,7 @@ class ChatGptUiMonitor : AccessibilityService() {
             val seconds = durationSec % 60L
             textView.text = String.format(Locale.US, "%02d:%02d:%02d", hours, minutes, seconds)
             updateEndTileCountdown()
+            refreshVolumeFocus()
             updateVoiceVolume()
             maintainVoiceScreen()
             mainHandler.postDelayed(this, 1000L)
@@ -803,6 +897,7 @@ class ChatGptUiMonitor : AccessibilityService() {
     private fun requireNotificationEnd(reason: String) {
         if (waitingForClockResume || !managedCall()) return
         nativeEnd = true
+        filterVolumeKeys(false)
         reviewingPhoto = false
         panelEnd = false
         inactiveWindow = null
@@ -989,6 +1084,7 @@ class ChatGptUiMonitor : AccessibilityService() {
         transfer = t
         showTilesForPc = true
         endButtonPending = true
+        pauseVolume()
         endTapAt = SystemClock.elapsedRealtime()
         voiceEndButton?.isEnabled = false
         explicitEndClicked = true
@@ -1064,6 +1160,7 @@ class ChatGptUiMonitor : AccessibilityService() {
                     transfer = t
                     showTilesForPc = true
                     endButtonPending = true
+                    pauseVolume()
                     endTapAt = SystemClock.elapsedRealtime()
                     button.isEnabled = false
                     preemptPhoto()
@@ -1144,6 +1241,7 @@ class ChatGptUiMonitor : AccessibilityService() {
                         return@setOnClickListener
                     }
                     endButtonPending = true
+                    pauseVolume()
                     endTapAt = SystemClock.elapsedRealtime()
                     preemptPhoto()
                     overlayDrawLogged = false
@@ -1236,6 +1334,7 @@ class ChatGptUiMonitor : AccessibilityService() {
             val clock = headerField("00:00", 23, 1f, Color.WHITE)
             clock.typeface = Typeface.MONOSPACE
             val volumeHeader = if (landscape) headerField("Разговор", 15, 0.9f, Color.rgb(167, 202, 223)) else null
+            volumeHeader?.setOnClickListener { updateVoiceVolume(announce = true) }
             val session = headerField("00:00:00", 20, 1.3f, Color.rgb(177, 229, 255))
             session.typeface = Typeface.MONOSPACE
             val status = TextView(this).apply {
@@ -1368,7 +1467,7 @@ class ChatGptUiMonitor : AccessibilityService() {
             val host = FrameLayout(this)
             host.addView(panel)
             host.addView(preview)
-            val volume = JarvisVolume(host, volumeHeader, volumeSession)
+            val volume = JarvisVolume(host, volumeHeader, volumeSession, ::volumePanelActive)
             var expanded = false
             fun positionPreview() {
                 val rect = Rect(0, 0, slot.width, slot.height)
@@ -1386,6 +1485,16 @@ class ChatGptUiMonitor : AccessibilityService() {
             (getSystemService(Context.WINDOW_SERVICE) as WindowManager).addView(host, params)
             voiceEndOverlay = host
             voiceVolume = volume
+            host.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(view: View) = Unit
+                override fun onViewDetachedFromWindow(view: View) {
+                    if (voiceEndOverlay === view) stopVolumePanel()
+                }
+            })
+            runCatching { getSystemService(AudioManager::class.java).registerAudioDeviceCallback(outputChange, mainHandler) }
+            volumeObserver = runCatching {
+                LinkedVolume.observe(this) { updateVoiceVolume() }
+            }.getOrNull()
             waitingTile = wait
             activeTilePanel = right
             voiceEndButton = button
@@ -1420,7 +1529,18 @@ class ChatGptUiMonitor : AccessibilityService() {
         }
     }
 
+    private fun stopVolumePanel() {
+        volumeWindowId = -1
+        volumeWindowFocused = false
+        filterVolumeKeys(false)
+        runCatching { getSystemService(AudioManager::class.java).unregisterAudioDeviceCallback(outputChange) }
+        volumeObserver?.let { unregisterReceiver(it) }
+        volumeObserver = null
+        voiceVolume?.stopBoost()
+    }
+
     private fun removeVoiceEndOverlay(reason: String) {
+        stopVolumePanel()
         watchCallNotification(false)
         notificationEnd = null
         interruptedPhoto = false
@@ -1428,7 +1548,6 @@ class ChatGptUiMonitor : AccessibilityService() {
         panelEnd = false
         mainHandler.removeCallbacks(pollPanelEnd)
         cancelPcEnd()
-        voiceVolume?.stopBoost()
         voiceVolume = null
         controlPending = false
         endRecognizerFactory = null
@@ -1794,6 +1913,7 @@ class ChatGptUiMonitor : AccessibilityService() {
             pcEnd.begin(KernelWebcam.micBaseline())
             activeVoiceSince = interrupted.startedAt
             voiceWindowId = interrupted.windowId
+            volumeWindowId = interrupted.windowId
             recoveryRequest = interrupted.uncertain
             releaseBarrier = interrupted.barrier
             endRecognizerFactory = interrupted.createRecognizer
@@ -1801,6 +1921,8 @@ class ChatGptUiMonitor : AccessibilityService() {
             voiceObserved = interrupted.confirmed
             confirmedInCurrentLaunch = interrupted.confirmed
             chatGptForeground = !MainActivity.clockInForeground()
+            nativeEnd = interrupted.nativeEnd
+            interrupted.volumeSession.rebind()
             showVoiceEndOverlay(interrupted.volumeSession)
             if (voiceEndOverlay == null) return
             MonitorLog.add(this, "VOICE_PANEL_REBOUND")
@@ -1844,6 +1966,13 @@ class ChatGptUiMonitor : AccessibilityService() {
         timedAccessibility("onAccessibilityEvent type=${event?.eventType ?: -1}") {
         event ?: return
         if (ExitControl.isStopped(this)) return
+        if (voiceVolume != null && confirmedInCurrentLaunch &&
+            (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED ||
+                event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)) {
+            val focused = volumeWindowFocused
+            refreshVolumeFocus()
+            if (!focused && volumeWindowFocused) updateVoiceVolume()
+        }
         val packageName = event.packageName?.toString() ?: return
         // Window-state events for other packages are needed to know when
         // ChatGPT has genuinely left the foreground. Ignore keyboard/SystemUI.
@@ -2079,7 +2208,7 @@ class ChatGptUiMonitor : AccessibilityService() {
                 knownMicMuted = micMuted
                 MonitorLog.add(this, "VOICE_READY_CHECK recording=$recording muted=$micMuted " +
                     "connecting=$connectionIndicator sinceClickMs=$elapsed")
-                confirmVoiceActive()
+                confirmVoiceActive(root.windowId)
                 startVoiceEndCapture(root.windowId, launch.createEndRecognizer)
                 return
             }
@@ -2332,7 +2461,8 @@ class ChatGptUiMonitor : AccessibilityService() {
         autoEndPending = false
         spokenEndPending = false
         stopVoiceEndCapture()
-        voiceVolume?.restore()
+        filterVolumeKeys(false)
+        voiceVolume?.stopBoost()
         voiceObserved = false
         confirmedInCurrentLaunch = false
         activeVoiceSince = 0L
@@ -2509,6 +2639,7 @@ class ChatGptUiMonitor : AccessibilityService() {
                             ChatGptBridge.verifiedBackgroundSession(this)) {
                             MonitorLog.add(this, "VOICE_TIMEOUT_ACTIVE_UI_REQUEST_END")
                             autoEndPending = true
+                            pauseVolume()
                             ChatGptBridge.requestEnd(this)
                             mainHandler.postDelayed({
                                 if (!ExitControl.isStopped(this) && ChatGptBridge.endRequested(this))
@@ -2589,7 +2720,7 @@ class ChatGptUiMonitor : AccessibilityService() {
             if (voiceEndOverlay == null && !ChatGptBridge.backgroundSessionActive(this)) return
             if (waitingForClockResume || ignoreVoiceAfterProjectTimeout ||
                 ChatGptBridge.voiceLaunchRequested(this)) return
-            confirmVoiceActive()
+            confirmVoiceActive(root.windowId)
             return
         }
         // Do not interpret a transient start button during initial Voice startup
@@ -2599,6 +2730,7 @@ class ChatGptUiMonitor : AccessibilityService() {
             SystemClock.elapsedRealtime() - activeVoiceSince >= 1500L) {
             // Wait for a second stable scan; a single transient tree is not enough.
             leavingVoice = true
+            pauseVolume()
             mainHandler.postDelayed({
                 if (!leavingVoice) return@postDelayed
                 leavingVoice = false
@@ -2629,7 +2761,9 @@ class ChatGptUiMonitor : AccessibilityService() {
             node.text?.toString()?.trim()?.startsWith("Подключение") == true ||
             node.contentDescription?.toString()?.trim()?.startsWith("Подключение") == true
 
-    private fun confirmVoiceActive() {
+    private fun confirmVoiceActive(windowId: Int) {
+        volumeWindowId = windowId
+        refreshVolumeFocus()
         if (!voiceObserved) {
             // The project screen may also contain a control named "Завершить".
             // Relearn controls on the live Voice surface for each new session.
@@ -2722,12 +2856,14 @@ class ChatGptUiMonitor : AccessibilityService() {
     }
 
     override fun onInterrupt() {
+        pauseVolume()
         if (transfer != null || panelEnd) requireNotificationEnd("interrupted")
         stopVoiceEndCapture()
         MonitorLog.add(this, "ACCESSIBILITY_INTERRUPTED")
     }
 
     override fun onDestroy() {
+        filterVolumeKeys(false)
         browsecRecovery.stop()
         unregisterAudioSessionDiagnostics()
         voiceLaunchTimeoutGeneration.incrementAndGet()
@@ -2772,9 +2908,8 @@ class ChatGptUiMonitor : AccessibilityService() {
             if (MainActivity.canShowUsbPreview()) clockResumedAfterVoice(context)
             return true
         }
-        internal fun adjustVoiceVolume(direction: Int) = instance?.updateVoiceVolume(direction) == true
-        internal fun deferSpeakerProfile(index: Int) =
-            instance?.voiceVolume?.session?.deferProfile(index) == true
+        internal fun adjustVoiceVolume(direction: Int, physical: Boolean = false) =
+            instance?.updateVoiceVolume(direction, physical = physical) == true
         /** Called by the existing clock Activity after it has resumed. */
         fun clockResumedAfterVoice(context: Context) {
             val service = instance ?: return

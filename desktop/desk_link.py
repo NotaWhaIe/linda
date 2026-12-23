@@ -134,6 +134,11 @@ def sign_challenge(message):
 class UsbProof:
     def __init__(self):
         self.stock = self.active = None
+        self.active_at = None
+
+    def playback_allowed(self):
+        return (self.active is not None and self.active_at is not None
+                and time.monotonic() - self.active_at < 20)
 
     def respond(self):
         stock, active = present_usb("adb"), present_usb("linda,adb")
@@ -168,6 +173,7 @@ class UsbProof:
             self.stock, self.active = (session, transport, now), None
         else:
             self.active = transport
+            self.active_at = time.monotonic()
 
 
 def exchange(status, demand="-"):
@@ -419,6 +425,13 @@ def main():
     camera = Camera(STATE)
     webcam = Receiver(ADB, STATE, camera)
     proof = UsbProof() if not once and (STATE / "jarvis-usb.pub").is_file() else None
+    playback = None
+    if proof:
+        try:
+            import wake_playback
+            playback = wake_playback.start(ADB, present_usb, STATE, proof.playback_allowed)
+        except (ImportError, OSError, RuntimeError):
+            pass  # The camera, microphone and clock can run without a render reference.
     if not once:
         camera.cleanup_stale()
     while not stop.exists() or once:
@@ -470,6 +483,8 @@ def main():
         delay = 1 if demand != "-" else 5
         camera.wake.wait(delay if result == "connected" else 3)
         camera.wake.clear()
+    if playback:
+        playback.set()
     camera.disconnect()
     if webcam.worker:
         webcam.worker.join(timeout=20)
