@@ -78,11 +78,36 @@ class TodoistSetup : Activity() {
     }
 }
 
-internal class TodoistPanel(context: Context) : FrameLayout(context) {
+internal class TodoistPanel(context: Context, initiallyActive: Boolean = true) : FrameLayout(context) {
     private val host = AppWidgetHost(context, HOST)
+    private var listening = false
+    private var active = initiallyActive
+    private val populate = Runnable {
+        if (active && isAttachedToWindow) {
+            if (childCount == 0) loadPanel()
+            (getChildAt(0) as? TodoistInbox)?.startUpdates()
+        }
+    }
+
+    init { visibility = if (active) VISIBLE else INVISIBLE }
+
+    fun setActive(value: Boolean) {
+        if (value == active) return
+        active = value
+        visibility = if (active) VISIBLE else INVISIBLE
+        if (!active) {
+            removeCallbacks(populate)
+            val inbox = getChildAt(0) as? TodoistInbox
+            if (inbox != null) inbox.stopUpdates() else clearPanel()
+        } else if (isAttachedToWindow) postOnAnimation(populate)
+    }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        if (active) postOnAnimation(populate)
+    }
+
+    private fun loadPanel() {
         val key = java.io.File(context.noBackupFilesDir, "todoist.key")
         if (key.isFile) {
             addView(TodoistInbox(context, key), LayoutParams(-1, -1))
@@ -102,6 +127,7 @@ internal class TodoistPanel(context: Context) : FrameLayout(context) {
                     if (w > 0 && h > 0) runCatching { widget.updateAppWidgetSize(null, w, h, w, h) }
                 }
                 host.startListening()
+                listening = true
                 return
             }
         } catch (_: RuntimeException) { removeAllViews() }
@@ -113,9 +139,15 @@ internal class TodoistPanel(context: Context) : FrameLayout(context) {
         })
     }
 
-    override fun onDetachedFromWindow() {
-        runCatching { host.stopListening() }
+    private fun clearPanel() {
+        removeCallbacks(populate)
+        if (listening) runCatching { host.stopListening() }
+        listening = false
         removeAllViews()
+    }
+
+    override fun onDetachedFromWindow() {
+        clearPanel()
         super.onDetachedFromWindow()
     }
 }

@@ -1,9 +1,11 @@
 """Windows USB companion for LindaAI. No network service or arbitrary commands."""
 import ctypes as c
+import json
 import os
 from pathlib import Path
 import secrets
 import re
+import shutil
 import subprocess
 import time
 import sys
@@ -21,6 +23,108 @@ SYSTEM = Path(os.environ["SystemRoot"]) / "System32"
 APPS = {"CALC": SYSTEM / "calc.exe", "NOTEPAD": SYSTEM / "notepad.exe"}
 STATE = Path(os.environ["LOCALAPPDATA"]) / "JarvisUSB"
 KERNEL = c.windll.kernel32
+
+
+def weekly_quota(data, now):
+    """Use a single Codex server snapshot. The weekly bucket can be in either slot."""
+    buckets = data.get("rateLimitsByLimitId")
+    limits = data.get("rateLimits") if buckets is None else buckets.get("codex")
+    if not isinstance(limits, dict) or limits.get("limitId") != "codex":
+        return None
+    weekly = [win for win in (limits.get("primary"), limits.get("secondary"))
+              if isinstance(win, dict) and win.get("windowDurationMins") == 10080]
+    if len(weekly) != 1:
+        return None
+    used, reset = weekly[0].get("usedPercent"), weekly[0].get("resetsAt")
+    if (type(used) in (int, float) and 0 <= used <= 100
+            and type(reset) is int and now < reset <= now + 604860):
+        return round(100 - used), reset
+    return None
+
+
+def read_limits():
+    # Resolve the current packaged executable after Store updates, including at logon.
+    location = subprocess.check_output([
+        str(SYSTEM / "WindowsPowerShell/v1.0/powershell.exe"), "-NoProfile", "-NonInteractive",
+        "-Command", "(Get-AppxPackage OpenAI.Codex).InstallLocation"
+    ], timeout=12, creationflags=subprocess.CREATE_NO_WINDOW, stderr=subprocess.DEVNULL).decode().strip()
+    if not Path(location).is_absolute():
+        raise ValueError("Codex package unavailable")
+    exe = Path(location) / "app/resources/codex.exe"
+    with subprocess.Popen([str(exe), "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW) as proc:
+        def send(**request):
+            proc.stdin.write(json.dumps(request).encode() + b"\n")
+            proc.stdin.flush()
+
+        timer = threading.Timer(20, proc.kill)
+        timer.start()
+        try:
+            send(method="initialize", id=1, params=dict(clientInfo=dict(name="linda_clock", version="1.0"),
+                                                       capabilities=dict(experimentalApi=True)))
+            for line in proc.stdout:
+                reply = json.loads(line)
+                if reply.get("id") == 1:
+                    send(method="initialized")
+                    send(method="account/rateLimits/read", id=2)
+                elif reply.get("id") == 2:
+                    return reply["result"]
+            raise ValueError("No limit response")
+        finally:
+            timer.cancel()
+            proc.terminate()
+
+
+def reset_fields(data, now):
+    count = data["availableCount"]
+    credits = [c for c in data.get("credits", []) if c.get("status") == "available"]
+    if type(count) is not int or count != len(credits) or count > 999:
+        return "- -"
+    active = 0
+    nearest = None
+    for credit in credits:
+        if credit.get("resetType") != "codexRateLimits":
+            continue
+        expiry = credit.get("expiresAt")
+        if expiry is not None:
+            if type(expiry) is not int:
+                return "- -"
+            if expiry <= now:
+                continue
+            if nearest is None or expiry < nearest:
+                nearest = expiry
+        active += 1
+    return f"{active} {nearest or '-'}"
+
+
+class ClockQuota:
+    def __init__(self):
+        self.sample = (None, None)
+        self.stop = threading.Event()
+
+    def refresh(self):
+        # Session files can belong to another account or contain a previous
+        # window. Never splice them into the active account's usage display.
+        while not self.stop.is_set():
+            try:
+                data = read_limits()
+                quota = weekly_quota(data, time.time())
+                self.sample = quota, data.get("rateLimitResetCredits")
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+                self.sample = None, None
+                quota = None
+            # Refresh at the boundary, never synthesize a new week or 100%.
+            delay = min(120, max(5, quota[1] - time.time() + 1)) if quota else 30
+            self.stop.wait(delay)
+
+    def fields(self, now):
+        sample, credits = self.sample
+        quota = f"{sample[0]} {sample[1]}" if sample and now < sample[1] <= now + 604860 else "- -"
+        try:
+            spares = reset_fields(credits, now)
+        except (KeyError, TypeError, AttributeError):
+            spares = "- -"
+        return f"{quota} {spares}"
 
 
 def cpu_times():
@@ -58,13 +162,27 @@ def legion_mode():
     return sensor_value("LegionMode", 3)
 
 
+def disk_c():
+    try:
+        total, _, free = shutil.disk_usage("C:\\")
+    except OSError:
+        return "- -"
+    if not 0 <= free <= total or total == 0:
+        return "- -"
+    return f"{round(100 * (total - free) / total)} {free // (1 << 30)}"
+
+
+class GpuMemory(c.Structure):
+    _fields_ = [(name, c.c_ulonglong) for name in ("total", "free", "used")]
+
+
 def gpu():
-    load = temp = "-"
+    load = temp = vram = "-"
     try:
         lib = c.WinDLL(str(SYSTEM / "nvml.dll"))
         dev = c.c_void_p()
         if lib.nvmlInit_v2() != 0:
-            return load, temp
+            return load, temp, vram
         try:
             values = (c.c_uint * 2)()
             degrees = c.c_uint()
@@ -73,11 +191,14 @@ def gpu():
                     load = str(values[0])
                 if not lib.nvmlDeviceGetTemperature(dev, 0, c.byref(degrees)) and 1 <= degrees.value <= 125:
                     temp = str(degrees.value)
+                mem = GpuMemory()
+                if not lib.nvmlDeviceGetMemoryInfo(dev, c.byref(mem)) and 0 <= mem.used <= mem.total and mem.total:
+                    vram = str(round(100 * mem.used / mem.total))
         finally:
             lib.nvmlShutdown()
     except (OSError, AttributeError):
         pass
-    return load, temp
+    return load, temp, vram
 
 
 # Optional companion for the private kernel lab. No keys are created at startup.
@@ -146,7 +267,19 @@ class UsbProof:
             return
         profile = "adb" if stock else "linda,adb"
         transport = usb_transport()
-        message = proof_shell(profile, "head -c 100 jarvis.challenge")
+        # A query is always made through the same serial/profile-checked USB transport.
+        # Old phones and the initial stock handshake still publish a file.
+        query = ('{ exec 3<>desk.out; echo Q 1<>desk.pipe; '
+                 'read -r -t 1 m <&3 && echo -n "$m"; }')
+        read = "head -c 100 jarvis.challenge"
+        if not stock:
+            read = ('{ if test -p desk.out && test -p desk.pipe && '
+                    f'm=$({query}) && test -n "$m"; then echo -n "RAM:$m"; '
+                    'else head -c 100 jarvis.challenge; fi; }')
+        message = proof_shell(profile, read)
+        ram = not stock and message.startswith("RAM:")
+        if ram:
+            message = message[4:]
         match = CHALLENGE.fullmatch(message)
         if not match:
             return
@@ -167,8 +300,13 @@ class UsbProof:
         if not present_usb(profile) or usb_transport() != transport:
             return
         # The response is unique to this one token. Never write status as a proof.
-        proof_shell(profile, f'test "$(head -c 100 jarvis.challenge)" = "{message}" && '
-                    f'printf %s {signature} > jarvis.tmp && mv jarvis.tmp jarvis.{token}')
+        if ram:
+            proof_shell(profile, f'test -p desk.out && test -p desk.pipe && '
+                        f'test "$({query})" = "{message}" && '
+                        f'echo R {token} {signature} 1<>desk.pipe')
+        else:
+            proof_shell(profile, f'test "$(head -c 100 jarvis.challenge)" = "{message}" && '
+                        f'printf %s {signature} > jarvis.tmp && mv jarvis.tmp jarvis.{token}')
         if stock:
             self.stock, self.active = (session, transport, now), None
         else:
@@ -183,8 +321,13 @@ def exchange(status, demand="-"):
         "cd cache || exit 1; "
         "if test -f webcam.request; then head -c 64 webcam.request; echo; fi; "
         "if test -f desk.request; then head -c 64 desk.request; rm -f desk.request; fi; "
-        f"echo $(date +%s) {demand} > webcam.new && mv webcam.new webcam.status; "
-        f"echo {status} > desk.new && mv desk.new desk.status"
+        # Only a paired kernel listens. An orphaned pipe after a rollback must time out.
+        # Camera state already travels over USB. Older releases require both files.
+        'if test -p desk.pipe && '
+        f'toybox timeout -s KILL 0.4 sh -c "echo D2 {status} >desk.pipe" 2>/dev/null; then :; '
+        'else '
+        f'echo $(date +%s) {demand} > webcam.new && mv webcam.new webcam.status; '
+        f'echo {status} > desk.new && mv desk.new desk.status; fi'
     )
     return subprocess.check_output(
         ADB + ["shell", "run-as com.skycatslab.lindaai sh -c '" + script + "'"],
@@ -434,14 +577,18 @@ def main():
             pass  # The camera, microphone and clock can run without a render reference.
     if not once:
         camera.cleanup_stale()
+    quota = ClockQuota()
+    if not once:
+        threading.Thread(target=quota.refresh, daemon=True).start()
     while not stop.exists() or once:
         idle, total = cpu_times()
         cpu = round(100 * (1 - (idle - last_idle) / max(1, total - last_total)))
         last_idle, last_total = idle, total
         token = secrets.token_hex(8)
-        gpu_load, gpu_temp = gpu()
+        gpu_load, gpu_temp, vram = gpu()
         status = (f"{int(time.time())} {min(100, max(0, cpu))} {gpu_load} {memory()} "
-                  f"{cpu_temperature()} {gpu_temp} {legion_mode()} {token}")
+                  f"{cpu_temperature()} {gpu_temp} {legion_mode()} {quota.fields(time.time())} "
+                  f"{vram} {disk_c()} {token}")
         try:
             demand = "-" if proof else camera.request()
             reply = exchange(status, demand)
@@ -483,6 +630,7 @@ def main():
         delay = 1 if demand != "-" else 5
         camera.wake.wait(delay if result == "connected" else 3)
         camera.wake.clear()
+    quota.stop.set()
     if playback:
         playback.set()
     camera.disconnect()

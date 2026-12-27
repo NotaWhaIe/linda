@@ -32,7 +32,10 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.background
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -85,8 +88,6 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.positionOnScreen
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -129,7 +130,7 @@ class MainActivity : ComponentActivity() {
                 clock.getSystemService(android.os.PowerManager::class.java)?.isInteractive == true &&
                 clock.getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked == false
         }
-        internal fun returnFromUsbChooser() {
+        internal fun restoreClockTask() {
             val clock = clockRef?.get() ?: return
             if (clock.clockResumed || clock.isFinishing || clock.isDestroyed ||
                 clock.getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked != false ||
@@ -348,6 +349,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (KernelWebcam.paired) {
+            DeskPipe.start(cacheDir)
+            DeskPanel.start(cacheDir)
+        }
+        MediaLink.start(this)
         clockRef = java.lang.ref.WeakReference(this)
         phoneVolumeObserver = runCatching {
             LinkedVolume.observe(this) {
@@ -489,10 +495,16 @@ class MainActivity : ComponentActivity() {
                 } else {
                     // A touch on the visible idle clock returns to the dashboard.
                     // Until permissions are granted, leave the active UI accessible.
-                    val idleScreen = !BuildConfig.USB_VIDEO_TEST && !Webcam.active.value && !UsbDictation.active.value && !CassandraState.alarmRinging.value &&
+                    var expanded by remember { mutableStateOf(false) }
+                    val panelItem = DeskPanel.item.value
+                    val interrupt = !clockResumed || CassandraState.alarmRinging.value ||
+                        CassandraState.reminderVisibleId.longValue >= 0L || Webcam.active.value ||
+                        UsbDictation.active.value || CassandraState.jarvisBusy.value
+                    LaunchedEffect(interrupt) { if (interrupt) expanded = false }
+                    val idleScreen = !expanded && !BuildConfig.USB_VIDEO_TEST && !Webcam.active.value && !UsbDictation.active.value && !CassandraState.alarmRinging.value &&
                         CassandraState.reminderVisibleId.longValue < 0L &&
                         accessibilityConnected && microphoneAllowed &&
-                        nowElapsed >= dashboardUntil &&
+                        nowElapsed >= maxOf(dashboardUntil, (panelItem?.received ?: -60_000L) + 60_000L) &&
                         nowElapsed - maxOf(recognizedTextMs, manualWakeAt, alertEventMs) >= 30_000L
                     LaunchedEffect(idleScreen) {
                         MonitorLog.add(this@MainActivity,
@@ -517,6 +529,9 @@ class MainActivity : ComponentActivity() {
                             sendServiceAction(CassandraListeningService.ACTION_JARVIS)
                         }
                     }
+                    // Reserve the same space for navigation on both screens. Showing the
+                    // buttons must not resize and remeasure the entire dashboard.
+                    DashboardNavigation(window, idleScreen)
                     if (idleScreen) {
                         if (detectPerson && !jarvisStarting) {
                             DisposableEffect(Unit) { onDispose { presence.stop() } }
@@ -537,8 +552,14 @@ class MainActivity : ComponentActivity() {
                             clockMillis = clockMillis,
                             onShowActive = { manualWakeAt = SystemClock.elapsedRealtime() }
                         )
-                    } else ClockScreen(
-                        resumed = clockResumed,
+                    }
+                    ClockScreen(
+                        visible = !idleScreen,
+                        resumed = clockResumed && !idleScreen && !expanded,
+                        onOpenPanel = {
+                            if (!interrupt) expanded = true
+                            else Toast.makeText(this, "Дождитесь освобождения камеры и микрофона", Toast.LENGTH_SHORT).show()
+                        },
                         clockMillis = clockMillis,
                         assistantName = assistantSettings.displayName,
                         microphoneAllowed = microphoneAllowed,
@@ -583,6 +604,12 @@ class MainActivity : ComponentActivity() {
                             showSettings = true
                         }
                     )
+                    if (expanded && !interrupt) {
+                        ExpandedDeskPanel {
+                            expanded = false
+                            manualWakeAt = SystemClock.elapsedRealtime()
+                        }
+                    }
                 }
                 if (showAccessibilityExplanation && !accessibilityGranted) {
                     AlertDialog(
@@ -961,9 +988,6 @@ private fun DashboardStatusTile(
 
 // Shared by the dashboard and the voice overlay.
 internal object JarvisLayout {
-    // Absolute pixels include the Redmi cutout and the application's window insets.
-    data class Center(val x: Int, val y: Int)
-    var microphone: Center? = null
     const val cameraFooter = 25
     const val diameter = 90
     const val meterWidth = 46
@@ -983,14 +1007,7 @@ private fun JarvisButton(ready: Boolean, starting: Boolean, onStart: () -> Unit,
     val enabled = ready && !starting
     val green = if (ready || starting) Color(0xFF009E60) else Color(0xFF35564C)
     Box(
-        Modifier.size(diameter.dp).onGloballyPositioned { layout ->
-            val origin = layout.positionOnScreen()
-            if (origin.x.isFinite() && origin.y.isFinite()) {
-                JarvisLayout.microphone = JarvisLayout.Center(
-                    (origin.x + layout.size.width / 2f).roundToInt(),
-                    (origin.y + layout.size.height / 2f).roundToInt())
-            }
-        }.clip(CircleShape)
+        Modifier.size(diameter.dp).clip(CircleShape)
             .background(green.copy(alpha = brightness))
             .border(2.dp, Color.White.copy(alpha = 0.32f), CircleShape)
             .then(if (!enabled && passThrough) Modifier else Modifier
@@ -1010,9 +1027,34 @@ private fun JarvisButton(ready: Boolean, starting: Boolean, onStart: () -> Unit,
     }
 }
 
+// MIUI 12 reports zero for Compose navigationBarsIgnoringVisibility in landscape.
+@Suppress("DEPRECATION")
+@Composable
+private fun navigationLeft(): androidx.compose.ui.unit.Dp {
+    val view = androidx.compose.ui.platform.LocalView.current
+    return with(LocalDensity.current) { (view.rootWindowInsets?.stableInsetLeft ?: 0).toDp() }
+}
+
+@Suppress("DEPRECATION")
+@Composable
+private fun DashboardNavigation(window: android.view.Window, idle: Boolean) {
+    val decor = window.decorView
+    val original = remember(decor) { decor.systemUiVisibility }
+    DisposableEffect(decor) { onDispose { decor.systemUiVisibility = original } }
+    androidx.compose.runtime.SideEffect {
+        val layout = original or android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+            android.view.View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+        val flags = if (idle) layout or android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+            android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY else layout
+        if (decor.systemUiVisibility != flags) decor.systemUiVisibility = flags
+    }
+}
+
 @Composable
 private fun ClockScreen(
+    visible: Boolean,
     resumed: Boolean,
+    onOpenPanel: () -> Unit,
     clockMillis: Long,
     assistantName: String,
     microphoneAllowed: Boolean,
@@ -1035,7 +1077,7 @@ private fun ClockScreen(
         SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(clockMillis))
     }
     val context = LocalContext.current
-    var usbMenu by remember { mutableStateOf(false) }
+    var usbMenu by remember(visible) { mutableStateOf(false) }
     if (usbMenu && resumed) {
         AlertDialog(
             onDismissRequest = { usbMenu = false },
@@ -1077,7 +1119,7 @@ private fun ClockScreen(
     val isListening = CassandraState.isListening.value || UsbDictation.ready.value
     val isProcessing = isListening && CassandraState.isProcessingCommand.value
     // On the active screen the microphone and settings tiles are always visible.
-    val recognized = CassandraState.wakeVoskHypothesis.value.ifBlank { "—" }
+    val recognized = if (visible) CassandraState.wakeVoskHypothesis.value.ifBlank { "—" } else "—"
     // Label describes the actual state, not the action performed by tapping.
     val micTitle = if (UsbDictation.ready.value) "Готов для ПК" else if (isListening) "Включён" else "Выключен"
     val permissionsMissing = !accessibilityGranted || !microphoneAllowed
@@ -1091,8 +1133,14 @@ private fun ClockScreen(
     }
 
     val gap = JarvisLayout.gap.dp  // Identical to the working overlay grid.
+    // Keep the grid measured, but never place hidden controls or host a hidden inbox.
+    val panel = Modifier.fillMaxSize().layout { measurable, constraints ->
+        val grid = measurable.measure(constraints)
+        layout(grid.width, grid.height) { if (visible) grid.place(0, 0) }
+    }
     Column(
-        modifier = Modifier.fillMaxSize().background(ClockTiles.Back).padding(gap),
+        modifier = panel.then(if (visible) Modifier else Modifier.clearAndSetSemantics { })
+            .padding(start = navigationLeft()).background(ClockTiles.Back).padding(gap),
         verticalArrangement = Arrangement.spacedBy(gap)
     ) {
         // Full-width header: the status dot replaces the old purple Vosk tile.
@@ -1105,9 +1153,20 @@ private fun ClockScreen(
                 color = ClockTiles.Header
             ) {
                 Row(
-                    modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
+                    modifier = Modifier.fillMaxSize().padding(start = 2.dp, end = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    FlatTile(
+                        modifier = Modifier.size(48.dp).semantics {
+                            contentDescription = if (accessibilityGranted) "Настройки" else "Разрешить доступ"
+                        },
+                        color = if (accessibilityGranted) ClockTiles.Header
+                            else if (permissionBlinkOn) ClockTiles.Alert else Color(0xFF5E1425),
+                        onClick = if (accessibilityGranted) onOpenSettings else onOpenAccessibility
+                    ) {
+                        Text(if (accessibilityGranted) "⚙︎" else "!", Modifier.align(Alignment.Center),
+                            color = ClockTiles.Text, fontSize = 26.sp)
+                    }
                     Text(
                         time, color = ClockTiles.Text, fontFamily = FontFamily.Monospace,
                         fontSize = 32.sp, fontWeight = FontWeight.Bold,
@@ -1174,7 +1233,7 @@ private fun ClockScreen(
             horizontalArrangement = Arrangement.spacedBy(gap)
         ) {
             FlatTile(modifier = Modifier.width(JarvisLayout.meterWidth.dp).fillMaxHeight(), color = ClockTiles.Meter) {
-                MicInputMeter(Modifier.fillMaxSize(), usbDb)
+                if (visible) MicInputMeter(Modifier.fillMaxSize(), usbDb)
             }
             val alarmRevision = CassandraState.alarmRevision.intValue
             val alarms = remember(alarmRevision, clockMillis / 60000L) {
@@ -1202,12 +1261,14 @@ private fun ClockScreen(
                 }
                 val cameraWidth = with(density) { (units * 4).toDp() }
                 val topHeight = controls + with(density) { (units * 3).toDp() }
-                if (resumed) {
-                    androidx.compose.ui.viewinterop.AndroidView(
-                        modifier = Modifier.align(Alignment.CenterStart).width(side).fillMaxHeight(),
-                        factory = { TodoistPanel(it) }
-                    )
-                }
+                // Retain only the empty host on the clock, never its tasks or network worker.
+                androidx.compose.ui.viewinterop.AndroidView(
+                    modifier = Modifier.align(Alignment.CenterStart).width(side).fillMaxHeight()
+                        .background(Color(0xFF112A3B)),
+                    factory = { TodoistPanel(it, initiallyActive = false) },
+                    onRelease = { it.setActive(false) },
+                    update = { it.setActive(resumed) }
+                )
                 Column(Modifier.align(Alignment.CenterEnd).width(side).fillMaxHeight(),
                     verticalArrangement = Arrangement.spacedBy(gap)) {
                     Row(Modifier.height(topHeight), horizontalArrangement = Arrangement.spacedBy(gap)) {
@@ -1223,6 +1284,7 @@ private fun ClockScreen(
                                 update = {
                                     it.resumeTile()
                                     it.status(when {
+                                        Webcam.wifiSession -> "Wi-Fi · Стоп"
                                         !Webcam.connected.value && KernelWebcam.selected -> "USB · Стоп"
                                         !Webcam.connected.value -> "USB · Отмена"
                                         Webcam.automatic.value -> "● ПК · Стоп"
@@ -1231,10 +1293,11 @@ private fun ClockScreen(
                                 }
                             )
                         } else {
-                            DashboardStatusTile("📷", "ВЕБ-КАМЕРА", "USB",
+                            DashboardStatusTile("📷", "ВЕБ-КАМЕРА", if (Webcam.wifiReady.value) "Wi-Fi" else "USB",
                                 Webcam.message.value, cameraTile, ClockTiles.Camera,
                                 onClick = {
                                     when {
+                                        Webcam.wifiReady.value -> Webcam.message.value = "Выберите камеру на ПК"
                                         Webcam.companion.value -> Webcam.set(context, true)
                                         KernelWebcam.paired && KernelWebcam.busy -> Unit
                                         KernelWebcam.selected && !Webcam.waiting.value -> usbMenu = true
@@ -1244,7 +1307,7 @@ private fun ClockScreen(
                                 onClose = if (Webcam.companion.value) ({ Webcam.leaveUsb(byUser = true) }) else null)
                         }
                         if (UsbDictation.active.value) {
-                            DashboardStatusTile("🎙", "МИКРОФОН USB", "Стоп",
+                            DashboardStatusTile("🎙", if (Webcam.wifiReady.value) "МИКРОФОН WI-FI" else "МИКРОФОН USB", "Стоп",
                                 if (UsbDictation.sendingAudio) "Говорите" else "Подключение…",
                                 Modifier.weight(1f).fillMaxHeight(), ClockTiles.Mic,
                                 onClick = { KernelWebcam.stopAudio() })
@@ -1275,15 +1338,10 @@ private fun ClockScreen(
                             Modifier.width(cameraWidth).fillMaxHeight(), ClockTiles.Alarms,
                             onClick = if (CassandraState.alarmRinging.value) onStopAlarm else onOpenSettings,
                             extra = if (CassandraState.alarmRinging.value) "Остановить" else null)
-                        DashboardStatusTile("⚙", "НАСТРОЙКИ", if (accessibilityGranted) "⚙" else "!",
-                            if (accessibilityGranted) "Открыть" else "Разрешить доступ",
-                            Modifier.weight(1f).fillMaxHeight(),
-                            if (accessibilityGranted) ClockTiles.Settings
-                            else if (permissionBlinkOn) ClockTiles.Alert else Color(0xFF5E1425),
-                            onClick = if (accessibilityGranted) onOpenSettings else onOpenAccessibility)
+                        DeskPanelTile(Modifier.weight(1f).fillMaxHeight(), resumed, onOpenPanel)
                     }
                 }
-                JarvisButton(
+                if (visible) JarvisButton(
                     ready = jarvisReady,
                     starting = jarvisStarting,
                     onStart = onStartJarvis
@@ -1310,7 +1368,47 @@ private fun ClockScreen(
     }
 }
 
-/** Use the dashboard button centre independently of text metrics and the date. */
+/** Keep both countdowns anchored to the ring. */
+@Composable
+internal fun WeeklyQuota(stats: DeskLink.Stats?, modifier: Modifier) {
+    val remaining = stats?.weeklyRemaining
+    val countdown = stats?.resetIn ?: "—"
+    val spares = stats?.spareResets?.toString() ?: "—"
+    val label = remaining?.let { "$it%" } ?: "—"
+    BoxWithConstraints(modifier.semantics {
+        contentDescription = "Недельный лимит Codex, осталось $label, до обновления $countdown" +
+            ", сбросов в запасе $spares"
+    }, contentAlignment = Alignment.Center) {
+        val ringSize = maxWidth / 1.5f
+        Canvas(Modifier.size(ringSize)) {
+            val width = size.minDimension * 0.075f
+            val radius = (size.minDimension - width) / 2
+            drawCircle(Color(0xFF393939), radius, style = Stroke(width))
+            if (remaining != null && remaining > 0) {
+                drawArc(Color(0xFFA8A8A8), -90f, 360f * remaining / 100f, false,
+                    Offset(width / 2, width / 2), Size(radius * 2, radius * 2),
+                    style = Stroke(width, cap = StrokeCap.Round))
+            }
+        }
+        val scale = LocalDensity.current.fontScale
+        Text(countdown, Modifier.offset(y = -(ringSize / 2 + 14.dp)),
+            color = Color(0xFFBDBDBD), fontSize = (14f / scale).sp, maxLines = 1)
+        Text("В запасе: $spares", Modifier.offset(y = ringSize / 2 + 14.dp),
+            color = Color(0xFF92C9D9), fontSize = (12f / scale).sp, maxLines = 1)
+        stats?.expiresIn?.let { duration ->
+            Text("Сгорит через $duration",
+                Modifier.offset(y = ringSize / 2 + 30.dp).requiredWidth(116.dp),
+                color = if (stats.expiresSoon) Color(0xFFFF6464) else Color(0xFF92C9D9),
+                fontSize = (10.5f / scale).sp,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center, maxLines = 1)
+        }
+        val ratio = if (remaining == 100) 0.26f else 0.31f
+        Text(label, color = Color(0xFFC0C0C0), fontWeight = FontWeight.Medium,
+            fontSize = (ringSize.value * ratio / LocalDensity.current.fontScale).sp,
+            maxLines = 1, softWrap = false)
+    }
+}
+
 @Composable
 private fun FloatingIdleClockScreen(
     clockMillis: Long,
@@ -1321,25 +1419,30 @@ private fun FloatingIdleClockScreen(
         SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(clockMillis))
     }
     val date = remember(clockMillis / 60000L) {
-        SimpleDateFormat("EEEE, d MMMM", Locale("ru", "RU"))
-            .format(Date(clockMillis)).replaceFirstChar { it.uppercaseChar() }
+        val ru = Locale("ru", "RU")
+        val today = Date(clockMillis)
+        val weekday = SimpleDateFormat("EEE", ru).format(today).trimEnd('.')
+            .lowercase(ru).replaceFirstChar { it.uppercaseChar() }
+        SimpleDateFormat("yyyy.MM.dd", ru).format(today) + "_" + weekday
     }
     // Brightness is controlled globally through Settings.System.SCREEN_BRIGHTNESS.
     // Do not dim the clock text a second time with per-pixel alpha.
     val clockTextColor = Color.White
     BoxWithConstraints(
-        Modifier.fillMaxSize().background(Color.Black).clickable(onClick = onShowActive)
+        Modifier.fillMaxSize().background(Color.Black).clickable(onClick = onShowActive).padding(start = navigationLeft())
     ) {
         val scale = LocalDensity.current.fontScale
         val gap = JarvisLayout.gap.dp
         val meter = JarvisLayout.meterWidth.dp + gap
         val diameter = JarvisLayout.diameter.dp
         val separator = diameter + 18.dp
+        // Reserve the fixed quota column so changing digits cannot move the clock axis.
+        val clockStart = meter / 2 + minOf(78.dp, maxWidth * 0.105f) / 2 + 55.dp + 27.dp // left navigation inset
         val available = maxWidth - meter - gap * 2 - separator
         val timeSize = minOf(247f, available.value * 0.36f, maxHeight.value * 0.51f) / scale
         Box(
             Modifier.fillMaxSize().padding(gap).padding(
-                start = meter,
+                start = clockStart,
                 top = JarvisLayout.headerHeight.dp + gap,
                 bottom = JarvisLayout.footerHeight.dp + gap
             ),
@@ -1359,14 +1462,21 @@ private fun FloatingIdleClockScreen(
             JarvisButton(ready = onStartJarvis != null, starting = false,
                 onStart = onStartJarvis ?: onShowActive, passThrough = true)
         }
+        // The stand is centered on the physical panel, including the left navigation bar.
+        val clockAxis = Modifier.padding(start = clockStart)
+        val standCenter = Modifier.offset(x = (-22).dp)
         Text(
             date, color = clockTextColor, fontSize = (28f / scale).sp,
-            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 34.dp, start = meter),
+            modifier = clockAxis.align(Alignment.BottomCenter).padding(bottom = 53.dp),
             maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis
         )
         DeskStrip(
-            phoneModifier = Modifier.align(Alignment.TopCenter).padding(top = 6.dp),
-            pcModifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 6.dp)
+            quotaModifier = Modifier.align(Alignment.CenterStart)
+                .padding(start = meter / 2)
+                .offset(y = 3.dp)
+                .size(minOf(78.dp, maxWidth * 0.105f)),
+            pcModifier = standCenter.align(Alignment.TopCenter).padding(top = 6.dp),
+            phoneModifier = standCenter.align(Alignment.BottomCenter).padding(bottom = 6.dp)
         )
     }
 }

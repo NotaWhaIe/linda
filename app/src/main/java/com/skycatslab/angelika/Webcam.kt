@@ -36,6 +36,9 @@ internal object Webcam {
     private var owner: FrontPreview? = null
     private var session: Session? = null
     private var nativeSession = false
+    var wifiSession = false
+        private set
+    val wifiReady = mutableStateOf(false)
     private var usb = UsbDemand.OFF
     val companion = mutableStateOf(false)
     private var transportTick: Runnable? = null
@@ -73,7 +76,14 @@ internal object Webcam {
             "android.hardware.usb.action.USB_STATE"))?.getBooleanExtra("connected", false) == true
         KernelWebcam.micPaused = ExitControl.micPaused(context)
         val state = KernelWebcam.poll(cable, !cable && usbPower(context), context.cacheDir, foreground)
+        WifiMedia.focus(!cable && local == null && !KernelWebcam.busy && !state.linked &&
+            !overlay.value && !waiting.value && !ExitControl.isStopped(context), foreground)
+        wifiReady.value = WifiMedia.available()
         if (local == null && KernelWebcam.paired) {
+            if (WifiMedia.micKey() != 0 || WifiMedia.videoRequested()) {
+                syncPcMic(true, foreground)
+                return state
+            }
             // Keep the reservation through brief status gaps and while the UI is hidden.
             syncPcMic(state.linked || pcReserved && KernelWebcam.busy,
                 foreground && state.linked && state.id == 0 && !overlay.value && !waiting.value)
@@ -94,6 +104,7 @@ internal object Webcam {
     }
 
     fun pauseMedia() {
+        WifiMedia.focus(false, false)
         KernelWebcam.revokeMedia()
         syncPcMic(pcReserved, false)
         if (local != null || !KernelWebcam.paired || transportTick == null) {
@@ -107,6 +118,7 @@ internal object Webcam {
     }
 
     fun shutdownUsb() {
+        WifiMedia.focus(false, false)
         transportTick?.let { main.removeCallbacks(it) }
         transportTick = null
         leaveUsb()
@@ -122,7 +134,7 @@ internal object Webcam {
         usb = UsbDemand.OFF
     }
     private var local: LocalUsb? = null
-    val videoOnly get() = local == LocalUsb.VIDEO
+    val videoOnly get() = local == LocalUsb.VIDEO || (wifiSession && !UsbDictation.active.value)
     private var openingUntil = 0L
     private var pauseToken: Long? = null
     private var pauseDeadline = 0L
@@ -164,7 +176,7 @@ internal object Webcam {
                     if (match && android.os.SystemClock.elapsedRealtime() - checked < 200) {
                         chooserSeen = true
                         android.util.Log.i("LindaUSB", "MIUI USB chooser")
-                        MainActivity.returnFromUsbChooser()
+                        MainActivity.restoreClockTask()
                     } else if (remaining > 1) checkChooser(token, remaining - 1)
                 }
             }
@@ -239,6 +251,23 @@ internal object Webcam {
             }
             usb = transport(context, true)
             companion.value = local == null && KernelWebcam.paired && usb.linked
+            if (wifiSession && !WifiMedia.videoRequested()) stop()
+            if (WifiMedia.videoRequested() && !nativeSession && local == null) {
+                if (!wifiSession && !active.value && !ChatGptBridge.backgroundSessionActive(context) &&
+                    !ChatGptBridge.voiceLaunchRequested(context) && !CassandraState.isTalking.value &&
+                    !CassandraState.alarmRinging.value && !CassandraState.jarvisBusy.value &&
+                    (UsbDictation.ready.value || ExitControl.micPaused(context))) {
+                    wifiSession = true
+                    active.value = true
+                    automatic.value = true
+                    owner?.stream(true)
+                }
+                if (wifiSession) {
+                    connected.value = WifiMedia.videoConnected()
+                    audio.value = UsbDictation.sendingAudio
+                }
+                return
+            }
             if (local != null) {
                 if (!KernelWebcam.busy) stop(KernelWebcam.localError ?: IDLE)
                 else {
@@ -278,6 +307,7 @@ internal object Webcam {
             WebcamControl.Action.STOP -> stop(temporary = true)
             WebcamControl.Action.NONE -> if (!active.value && now >= errorUntil) {
                 message.value = when {
+                    WifiMedia.available() -> if (UsbDictation.active.value) "Микрофон на ПК" else "По запросу ПК"
                     UsbDictation.active.value -> if (usb.sound) "Звук на ПК" else "ПК запросил звук"
                     companion.value && KernelWebcam.guest -> "USB · Готово"
                     companion.value -> "Jarvis · Готово"
@@ -335,6 +365,17 @@ internal object Webcam {
 
     fun stop(reason: String = IDLE, keepManual: Boolean = false, temporary: Boolean = false,
              byUser: Boolean = false) {
+        if (wifiSession) {
+            if (byUser || reason != IDLE) WifiMedia.stop(2)
+            wifiSession = false
+            active.value = false
+            connected.value = false
+            automatic.value = false
+            audio.value = false
+            message.value = reason
+            if (owner?.tile == true) pauseTile() else owner?.stream(false)
+            return
+        }
         if (byUser) KernelWebcam.stopAudio()
         val pausePaired = temporary && nativeSession && local == null && KernelWebcam.paired
         val requested = if (byUser && local == null) KernelWebcam.lastPairedRequest() else null
@@ -420,7 +461,8 @@ internal object Webcam {
             android.util.Log.i("LindaUSB", "first frame rear=$rear mode=$mode")
             KernelWebcam.enable(true)
         }
-        if (owner !== view || !(if (nativeSession) KernelWebcam.offer(frame)
+        if (owner !== view || !(if (wifiSession) WifiMedia.offer(frame)
+            else if (nativeSession) KernelWebcam.offer(frame)
             else session?.offer(frame) == true)) frame.recycle()
     }
 

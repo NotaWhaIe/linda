@@ -1175,6 +1175,7 @@ class CassandraListeningService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        MediaLink.start(this)
         Webcam.service = this
         CassandraState.jarvisBusy.value = jarvisBusy()
         CassandraState.serviceActive.value = true
@@ -1446,7 +1447,7 @@ class CassandraListeningService : Service() {
             requestListening()
         }
         if (!Webcam.pcReserved) UsbDictation.stop()
-        else if (listening && !Webcam.active.value && !CassandraState.isTalking.value && !conversationStarting) {
+        else if (listening && (!Webcam.active.value || Webcam.wifiSession) && !CassandraState.isTalking.value && !conversationStarting) {
             if (pcMicBusy()) {
                 resumePcMic = true
                 releaseRecognizer()
@@ -1605,6 +1606,14 @@ class CassandraListeningService : Service() {
             val capture = wakeCapture?.takeIf { it.active } ?: WakeAudioCapture(
                 context = this,
                 model = readyModel,
+                canRetryName = {
+                    listening && !destroyed && !paused && !chatGptOwnsMicrophone &&
+                        !conversationStarting && !pcMicBusy() && !CassandraState.isTalking.value &&
+                        !Webcam.pcReserved && !Webcam.active.value && pendingVoiceDeletion == null &&
+                        speechBuffer == null && pendingAlarmPrefix == null && pendingNameOnly == null &&
+                        clarificationOriginalPhrase == null &&
+                        AssistantVoiceCommandParser.isBareName("джарвис", AssistantClockSettingsStore.load(this).name)
+                },
                 onRecognizedPhrase = { phrase ->
                     handleRecognizedPhrase(phrase)
                 },

@@ -1389,16 +1389,10 @@ class ChatGptUiMonitor : AccessibilityService() {
                 maxLines = 2
                 setAutoSizeTextTypeUniformWithConfiguration(10, 15, 1, TypedValue.COMPLEX_UNIT_SP)
             }
-            // The accessibility overlay can have different insets from the activity.
+            // The overlay has its own insets. Keep each action centred over its label.
             val center = object : FrameLayout(this) {
                 override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
-                    val origin = IntArray(2)
-                    getLocationOnScreen(origin)
-                    val anchor = JarvisLayout.microphone
                     val buttonSize = minOf(diameter, width, height / 2)
-                    val radius = buttonSize / 2
-                    val cx = ((anchor?.x ?: (origin[0] + width / 2)) - origin[0])
-                        .coerceIn(radius, width - buttonSize + radius)
                     fun place(view: View, x: Int, y: Int, w: Int, h: Int) {
                         view.measure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY),
                             MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY))
@@ -1409,7 +1403,7 @@ class ChatGptUiMonitor : AccessibilityService() {
                         val text = minOf(dp(30), space / 3)
                         val size = minOf(buttonSize, space - text)
                         val y = top + (space - size - text) / 2
-                        place(control, cx - size / 2, y, size, size)
+                        place(control, (width - size) / 2, y, size, size)
                         place(label, 0, y + size, width, text)
                     }
                     val split = height / 2
@@ -2890,7 +2884,7 @@ class ChatGptUiMonitor : AccessibilityService() {
     companion object {
         const val TARGET = "com.openai.chatgpt"
         private var interruptedCall: InterruptedCall? = null
-        private const val VOICE_PROJECT = "Голосовые чаты Джарвис"
+        private const val VOICE_PROJECT = "Облако_Голосовые чаты Джарвис"
         // Static lifetime is this app process only (never persisted).
         private val runtimeControlAddresses = mutableMapOf<String, ControlAddress>()
         @Volatile private var instance: ChatGptUiMonitor? = null
@@ -3030,6 +3024,8 @@ object MonitorLog {
     private const val KEY = "capture_enabled"
     private const val MAX_BYTES = 512_000L
     private val lock = Any()
+    private val diagnostics = TraceBuffer()
+    @Volatile private var generation = 0L
     private val ioThread = android.os.HandlerThread("AngelikaMonitorLogIO").apply { start() }
     private val ioHandler = android.os.Handler(ioThread.looper)
 
@@ -3044,14 +3040,23 @@ object MonitorLog {
     private fun file(context: Context) = File(context.filesDir, "chatgpt_ui_trace.txt")
 
     fun read(context: Context): String = synchronized(lock) {
-        file(context).takeIf { it.exists() }?.readText() ?: "Журнал пока пуст."
+        val saved = file(context).takeIf { it.exists() }?.readText().orEmpty()
+        val recent = diagnostics.text()
+        when {
+            recent.isEmpty() -> saved.ifEmpty { "Журнал пока пуст." }
+            else -> saved + "\nДиагностика в ОЗУ текущего сеанса\n" + recent
+        }
     }
 
-    fun clear(context: Context) = synchronized(lock) { file(context).delete(); Unit }
+    fun clear(context: Context) = synchronized(lock) {
+        generation++
+        diagnostics.clear()
+        file(context).delete()
+        Unit
+    }
 
     fun add(context: Context, message: String) {
-        // Logcat immediately; persist asynchronously so storage cannot stall
-        // accessibility state transitions or the UI thread.
+        val current = generation
         message.chunked(900).forEachIndexed { i, chunk ->
             Log.d("CassandraChatGptUI", "part=${i + 1} $chunk")
         }
@@ -3059,13 +3064,19 @@ object MonitorLog {
         val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
         ioHandler.post {
             synchronized(lock) {
+                if (current != generation) return@post
+                val line = "[$stamp] $message\n"
+                if (!TraceBuffer.persist(message)) {
+                    diagnostics.add(line)
+                    return@post
+                }
                 try {
                     val f = file(appContext)
                     if (f.exists() && f.length() > MAX_BYTES) {
                         val tail = f.readText().takeLast(250_000)
                         f.writeText("[earlier log truncated]\n$tail\n")
                     }
-                    f.appendText("[$stamp] $message\n")
+                    f.appendText(line)
                 } catch (e: Exception) {
                     Log.w("CassandraChatGptUI", "Could not write trace", e)
                 }

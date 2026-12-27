@@ -17,6 +17,30 @@ class JarvisProofTest {
     private val pin = (pair.public as RSAPublicKey).modulus.toString(16)
     private var tick = 0L
     private var last = ""
+    @Test fun ramUsesTheSameSignatureAndDoesNotLeaveFiles() {
+        val box = ProofMailbox()
+        val proof = JarvisProof(dir,pin) { tick++ }
+        fun reply(correct: Boolean): Boolean {
+            val msg = box.current() ?: return true
+            if (box.response(msg) != null) return true
+            val signature = Signature.getInstance("SHA256withRSA").run {
+                initSign(pair.private)
+                update((if (correct) msg else "other").toByteArray())
+                Base64.getEncoder().encodeToString(sign())
+            }
+            box.accept("unrelated $signature")
+            assertNull(box.response(msg))
+            box.accept(msg.substringAfterLast('.') + " " + signature)
+            assertFalse(File(dir,"jarvis.challenge").exists())
+            return true
+        }
+        assertTrue(proof.ask(true, 100, box) { reply(true) })
+        assertNull(box.current())
+        assertFalse(proof.ask(false, 100, box) { reply(false) })
+        assertNull(box.current())
+        assertTrue(proof.ask(false, 100, box) { reply(true) })
+        assertNull(box.current())
+    }
     private fun answer(message: String? = null, delay: Long = 0): Boolean {
         val request = File(dir, "jarvis.challenge")
         if (request.exists()) {

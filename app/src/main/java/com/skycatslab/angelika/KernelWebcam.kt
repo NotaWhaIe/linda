@@ -44,13 +44,14 @@ internal object KernelWebcam {
     @Volatile var guest = false
         private set
     fun stopAudio() {
+        WifiMedia.stop(1)
         blockedAudio = demand.audioId
         UsbDictation.refresh()
         Webcam.audioChanged()
     }
     @Volatile var micPaused = true
     // During Voice the media lease may be absent. This grants no audio.
-    fun micBaseline() = epoch to demand.audioId
+    fun micBaseline() = epoch to (WifiMedia.micKey().takeIf { it != 0 } ?: demand.audioId)
 
     fun signedLinkLive() = paired && running && !cancelled && !guest && demand.linked &&
         now() - stamp in 0..400
@@ -68,6 +69,7 @@ internal object KernelWebcam {
     }
 
     fun liveMicKey(): Pair<Long, Int>? {
+        WifiMedia.micKey().takeIf { it != 0 && !running && paired }?.let { return epoch to it }
         val state = demand
         if (!paired || !running || cancelled || micPaused || !state.linked ||
             !audioAllowed(state.audioId) || now() - stamp !in 0..400) return null
@@ -75,6 +77,7 @@ internal object KernelWebcam {
     }
 
     fun micRequest(): Int {
+        if (!running && paired && !micPaused) return WifiMedia.micRequest()
         val state = demand
         val t = now()
         return state.micRequestId(!micPaused && running && !cancelled && !enabled && paired &&
@@ -153,12 +156,15 @@ internal object KernelWebcam {
         val busyNow = running
         if (busyNow && !cancelled && paired && previous > 0 && lease - previous > 900)
             android.util.Log.i("LindaUSB", "USB poll gapMs=${lease - previous} foreground=$foreground")
-        val status = if (paired && !busyNow) java.io.File(cache, "desk.status").lastModified() else 0L
+        val pipeAt = if (paired && !busyNow) DeskPipe.receivedAt() else 0L
+        val fromPipe = pipeAt > 0 && lease - pipeAt in 0..8000L
+        val status = if (!paired || busyNow) 0L else if (fromPipe) pipeAt
+            else java.io.File(cache, "desk.status").lastModified()
         val eligible = attachment.eligible(lease, attached, usbPower, busyNow,
             busyNow && !cancelled && demand.linked, status)
         // A recent status is only a wake-up hint. Both signatures are mandatory.
         if (!BuildConfig.USB_VIDEO_TEST && eligible &&
-            (manualUsb || paired && status > 0 && System.currentTimeMillis() - status in 0..8000L)) {
+            (manualUsb || paired && (fromPipe || status > 0 && System.currentTimeMillis() - status in 0..8000L))) {
             attachment.started()
             cancelled = false
             epoch++
@@ -243,7 +249,8 @@ internal object KernelWebcam {
                                 thread(name="LindaJarvisProof") {
                                     try {
                                         var first = true
-                                        while (valid() && proof!!.ask(false, 16000, ::valid)) {
+                                        while (valid() && proof!!.ask(false, 16000,
+                                                if (DeskPipe.duplex()) DeskPipe.proof else null, ::valid)) {
                                             if (first) android.util.Log.i("LindaUSB", "companion verified")
                                             first = false
                                             verified.set(true)

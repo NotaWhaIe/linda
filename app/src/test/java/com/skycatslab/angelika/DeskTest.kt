@@ -5,6 +5,45 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class DeskTest {
+    @Test fun countdownUsesWeeklyResetAndNotSpareExpiry() {
+        val now = 1798189000L
+        val token = "0123456789abcdef"
+        fun sample(reset: String) = requireNotNull(DeskLink.parse(
+            "$now 20 31 40 52 47 3 98 $reset 1 1798190000 18 65 334 $token", now))
+        val stats = sample("1798792753")
+        assertEquals(1798792753L, stats.resetAt)
+        assertEquals("6д 23ч", stats.resetIn)
+        assertEquals("<1ч", stats.expiresIn)
+        for (invalid in listOf("-", "$now", "${now + 604861}")) {
+            assertNull(sample(invalid).resetAt)
+            assertNull(sample(invalid).resetIn)
+        }
+        assertNull(DeskLink.parse("$now 20 31 40 $token", now)?.resetIn)
+    }
+
+    @Test fun memoryAndDriveFieldsPreserveBothTimers() {
+        val token = "0123456789abcdef"
+        val header = "1000 20 31 40 52 47 3 98 605799 1 3700"
+        val line = "$header 18 65 334 $token"
+        assertTrue(DeskPipe.validSample(line))
+        val stats = requireNotNull(DeskLink.parse(line, 1000))
+        assertEquals(token, stats.nonce)
+        assertEquals("6д 23ч", stats.resetIn)
+        assertEquals("<1ч", stats.expiresIn)
+        assertTrue(stats.expiresSoon)
+        assertEquals(98, stats.weeklyRemaining)
+        assertTrue(DeskLoadDisplay().update(stats).text.contains("VRAM 18%   RAM 40%   C: 65% (своб. 334 ГиБ)"))
+        assertNull(DeskLink.parse("$header $token", 1000)?.diskUsed)
+        val unknown = requireNotNull(DeskLink.parse("$header - 101 -1 $token", 1000))
+        assertNull(unknown.vram)
+        assertNull(unknown.diskUsed)
+        assertNull(unknown.freeGiB)
+        assertEquals(40, unknown.ram)
+        val full = requireNotNull(DeskLink.parse("$header 0 100 0 $token", 1000))
+        assertEquals(0, full.vram)
+        assertEquals(0L, full.freeGiB)
+    }
+
     @Test fun webcamRequiresAnExplicitAddressedCommand() {
         fun command(text: String) = AssistantVoiceCommandParser.deskRequest(text, "Джарвис")
         assertEquals(DeskLink.Request.CAMERA_ON, command("Джарвис, включи веб-камеру"))
@@ -37,6 +76,47 @@ class DeskTest {
         assertNull(command("Джарвис, не открывай калькулятор на компьютере"))
         assertNull(command("Джарвис, запусти блокнот на компьютере и выйди"))
         assertNull(command("Джарвис, запусти консоль на компьютере"))
+    }
+
+    @Test fun weeklyQuotaIsOptionalAndDoesNotReplaceModeOrNonce() {
+        val token = "0123456789abcdef"
+        val prefix = "1000 20 31 40 52 47 3"
+        assertNull(DeskLink.parse("$prefix $token", 1001)?.weeklyRemaining)
+        for (n in listOf(0, 63, 100, -1, 101)) {
+            val stats = requireNotNull(DeskLink.parse("$prefix $n $token", 1001))
+            assertEquals(n.takeIf { it in 0..100 }, stats.weeklyRemaining)
+            assertEquals(DeskLink.LegionMode.PERFORMANCE, stats.mode)
+            assertEquals(token, stats.nonce)
+        }
+    }
+
+    @Test fun countdownAndSpareResetsAreIndependent() {
+        fun sample(seconds: Long, spares: String = "1") = requireNotNull(DeskLink.parse(
+            "1000 20 31 40 52 47 3 61 ${1000 + seconds} $spares 0123456789abcdef", 1000))
+        assertEquals("3д 22ч", sample(338400).resetIn)
+        assertEquals("1д 0ч", sample(86400).resetIn)
+        assertEquals("1ч", sample(3600).resetIn)
+        assertEquals("<1ч", sample(3599).resetIn)
+        assertNull(sample(0).resetIn)
+        assertNull(sample(0).weeklyRemaining)
+        assertEquals(1, sample(0).spareResets)
+        assertNull(sample(3600, "-").spareResets)
+        assertEquals(0, sample(3600, "0").spareResets)
+    }
+
+    @Test fun spareExpiryIsIndependentOfWeeklyReset() {
+        fun sample(count: String, expires: String) = requireNotNull(DeskLink.parse(
+            "1000 20 31 40 52 47 3 61 4600 $count $expires 0123456789abcdef", 1000))
+        assertEquals("2д 16ч", sample("1", "231400").expiresIn)
+        assertEquals("1ч", sample("1", "231400").resetIn)
+        assertEquals("<1ч", sample("1", "1001").expiresIn)
+        assertFalse(sample("1", "87400").expiresSoon)
+        assertTrue(sample("1", "87399").expiresSoon)
+        assertFalse(sample("0", "1001").expiresSoon)
+        assertFalse(sample("1", "1000").expiresSoon)
+        assertNull(sample("1", "1000").expiresIn)
+        assertNull(sample("0", "4600").expiresIn)
+        assertNull(sample("1", "-").expiresIn)
     }
 
     @Test fun statusExpiresAndRejectsBadInput() {
@@ -90,7 +170,7 @@ class DeskTest {
             val nonce = "0123456789abcde$index"
             val stats = requireNotNull(DeskLink.parse("1000 21 31 40 54 42 $code $nonce", 1001))
             assertEquals(nonce, stats.nonce)
-            val suffix = title?.let { "    ·    $it" }.orEmpty()
+            val suffix = title?.let { "   $it" }.orEmpty()
             assertEquals("CPU 21%  54 °C   GPU 31%  42 °C   RAM 40%$suffix", display.update(stats).text)
         }
     }

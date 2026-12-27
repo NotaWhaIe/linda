@@ -1,5 +1,7 @@
 package com.skycatslab.angelika
 
+import android.app.ActivityManager
+import android.os.StatFs
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -55,8 +57,13 @@ internal class DeskLoadDisplay {
             temperature(stats.cpuTemp, 85, 95)
             stats.gpu?.let { metric("GPU", it, last?.gpu) }
             if (stats.gpu != null) temperature(stats.gpuTemp, 80, 87)
+            stats.vram?.let { metric("VRAM", it, last?.vram) }
             metric("RAM", stats.ram, last?.ram)
-            stats.mode?.let { append("    ·    ${it.title}") }
+            stats.diskUsed?.let {
+                metric("C:", it, last?.diskUsed)
+                stats.freeGiB?.let { free -> append(" (своб. $free ГиБ)") }
+            }
+            stats.mode?.let { append("   ${it.title}") }
         }
         return label
     }
@@ -72,7 +79,7 @@ internal fun batteryMode(plugged: Int, status: Int, microamps: Int?, controller:
         return when {
             current > 20_000 -> "Заряжается"
             current < -20_000 -> "Разряжается"
-            else -> "Питается от сети"
+            else -> "От сети"
         }
     }
     return when (status) {
@@ -82,6 +89,11 @@ internal fun batteryMode(plugged: Int, status: Int, microamps: Int?, controller:
         BatteryManager.BATTERY_STATUS_NOT_CHARGING -> "Не заряжается"
         else -> "АКБ"
     }
+}
+
+internal fun usedPercent(total: Long, available: Long): String {
+    if (total <= 0 || available !in 0..total) return "—"
+    return "${kotlin.math.round((total - available) * 100.0 / total).toInt()}%"
 }
 
 private suspend fun Context.batteryLabel(sensor: ClockBatteryCurrent): String {
@@ -100,18 +112,31 @@ private suspend fun Context.batteryLabel(sensor: ClockBatteryCurrent): String {
         parts.add("${batteryMode(plugged, status, androidCurrent, measured)} $level%")
     }
     if (temp != -999) parts.add(String.format(Locale.ROOT, "%.1f °C", temp / 10f))
-    return parts.joinToString("    ·    ")
+    // Already on Dispatchers.IO. Count reclaimable RAM as available.
+    val ram = runCatching {
+        val info = ActivityManager.MemoryInfo()
+        getSystemService(ActivityManager::class.java).getMemoryInfo(info)
+        usedPercent(info.totalMem, info.availMem)
+    }.getOrDefault("—")
+    val disk = runCatching {
+        val data = StatFs(filesDir.path)
+        usedPercent(data.totalBytes, data.availableBytes)
+    }.getOrDefault("—")
+    parts.add("RAM $ram")
+    parts.add("Диск $disk")
+    return parts.joinToString(" · ")
 }
 
 @Composable
-internal fun DeskStrip(phoneModifier: Modifier, pcModifier: Modifier) {
+internal fun DeskStrip(phoneModifier: Modifier, pcModifier: Modifier, quotaModifier: Modifier) {
     val context = LocalContext.current.applicationContext
-    val lines by produceState("" to AnnotatedString(""), context) {
+    val lines by produceState(Triple("", AnnotatedString(""), null as DeskLink.Stats?), context) {
         val display = DeskLoadDisplay()
         withContext(Dispatchers.IO) {
             ClockBatteryCurrent().use { sensor ->
                 while (true) {
-                    value = context.batteryLabel(sensor) to display.update(DeskLink.read(context))
+                    val stats = DeskLink.read(context) ?: DeskPipe.wifiStats()
+                    value = Triple(context.batteryLabel(sensor), display.update(stats), stats)
                     delay(5000)
                 }
             }
@@ -126,9 +151,23 @@ internal fun DeskStrip(phoneModifier: Modifier, pcModifier: Modifier) {
         }
     }
     val fontScale = androidx.compose.ui.platform.LocalDensity.current.fontScale
-    Text(lines.first + "    ·    " + sound, phoneModifier, color = Color(0xFF92C9D9),
-        fontSize = (14f / fontScale).sp, maxLines = 1, softWrap = false)
-    Text(lines.second, pcModifier, color = Color(0xFF92C9D9), fontSize = 14.sp, maxLines = 1)
+    val phone = lines.first + " · " + sound
+    val size = when {
+        phone.length > 69 -> 10f
+        phone.length > 61 -> 11f
+        else -> 12f
+    }
+    Text(phone, phoneModifier, color = Color(0xFF92C9D9),
+        fontSize = (size / fontScale).sp, maxLines = 1, softWrap = false)
+    WeeklyQuota(lines.third, quotaModifier)
+    val pcSize = when {
+        lines.second.length > 95 -> 11f
+        lines.second.length > 86 -> 12f
+        lines.second.length > 72 -> 13f
+        else -> 14f
+    }
+    Text(lines.second, pcModifier, color = Color(0xFF92C9D9),
+        fontSize = (pcSize / fontScale).sp, maxLines = 1, softWrap = false)
 }
 
 @Composable

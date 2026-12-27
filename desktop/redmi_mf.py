@@ -85,6 +85,7 @@ class Camera:
         self.reader = None
         self.audio_reader = None
         self.samples = collections.deque(maxlen=4)
+        self.audio_tick = None
         self.direct = False
 
     def cleanup_stale(self):
@@ -179,6 +180,8 @@ class Camera:
                         stamp, pcm = 0., b''
                     file.WriteFile(handle, pcm if time.monotonic() - stamp < .12 else bytes(1920))
                     file.FlushFileBuffers(handle)
+                    if self.audio_tick:
+                        self.audio_tick(time.monotonic())
                     continue
                 client = pipe.GetNamedPipeClientProcessId(handle)
                 if not self.running():

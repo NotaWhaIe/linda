@@ -19,7 +19,6 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.log10
-import kotlin.math.sqrt
 
 /**
  * Owns the ONE microphone for the full lifetime of the assistant.
@@ -38,6 +37,7 @@ class WakeAudioCapture(
     private val context: Context,
     private val model: Model,
     private val onRecognizedPhrase: (String) -> Unit,
+    private val canRetryName: () -> Boolean,
     private val onPartial: (String) -> Unit,
     private val onCaptureError: (String) -> Unit,
     private val onDiagnostic: (String) -> Unit,
@@ -317,6 +317,47 @@ class WakeAudioCapture(
     }
     private var lastDisplayLevel = 0f
 
+    private fun openInput(source: Int, minBuffer: Int): AudioRecord {
+        val rec = AudioRecord(
+            source,
+            SAMPLE_RATE,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+            wakeBufferBytes(minBuffer, source == MediaRecorder.AudioSource.VOICE_RECOGNITION)
+        )
+        if (rec.state != AudioRecord.STATE_INITIALIZED) {
+            rec.release()
+            error("Не удалось открыть микрофон")
+        }
+        recorder = rec
+        if (AcousticEchoCanceler.isAvailable()) {
+            echoCanceler = AcousticEchoCanceler.create(rec.audioSessionId)
+            echoCanceler?.enabled = true
+        }
+        MonitorLog.add(context, "LOCAL_DUPLEX_AEC_SETUP " +
+            "session=${rec.audioSessionId} available=${AcousticEchoCanceler.isAvailable()} " +
+            "enabled=$aecEnabled hasControl=${echoCanceler?.hasControl() == true} " +
+            "mode=${(context.getSystemService(Context.AUDIO_SERVICE) as AudioManager).mode}")
+        onDiagnostic("AEC общего микрофона до начала записи: " +
+            (if (aecEnabled) "включён" else "недоступен"))
+        rec.startRecording()
+        MonitorLog.add(context, "LOCAL_DUPLEX_RECORD_STARTED " +
+            "session=${rec.audioSessionId} source=$source frames=${rec.bufferSizeInFrames} " +
+                "inputRouteType=${rec.routedDevice?.type ?: -1} " +
+            "aecEnabled=$aecEnabled hasControl=${echoCanceler?.hasControl() == true}")
+        check(rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+            "Запись с микрофона не запустилась"
+        }
+        return rec
+    }
+
+    private fun releaseInput() {
+        runCatching { echoCanceler?.release() }
+        echoCanceler = null
+        runCatching { recorder?.release() }
+        recorder = null
+    }
+
     fun start(pcStandby: Boolean = false) {
         if (!running.compareAndSet(false, true)) return
         // Discard from the very first read, even before the service binds a route.
@@ -330,43 +371,21 @@ class WakeAudioCapture(
                 SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
             )
             require(minBuffer > 0) { "Запись PCM16/16 кГц не поддерживается" }
-            val rec = AudioRecord(
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                maxOf(minBuffer * 2, 8192)
-            )
-            if (rec.state != AudioRecord.STATE_INITIALIZED) {
-                rec.release()
-                error("Не удалось открыть микрофон")
-            }
-            recorder = rec
-            if (AcousticEchoCanceler.isAvailable()) {
-                echoCanceler = AcousticEchoCanceler.create(rec.audioSessionId)?.apply {
-                    enabled = true
-                }
-            }
-            MonitorLog.add(context, "LOCAL_DUPLEX_AEC_SETUP " +
-                "session=${rec.audioSessionId} available=${AcousticEchoCanceler.isAvailable()} " +
-                "enabled=$aecEnabled hasControl=${echoCanceler?.hasControl() == true} " +
-                "mode=${(context.getSystemService(Context.AUDIO_SERVICE) as AudioManager).mode}")
-            onDiagnostic("AEC общего микрофона до начала записи: " +
-                (if (aecEnabled) "включён" else "недоступен"))
-            rec.startRecording()
-            MonitorLog.add(context, "LOCAL_DUPLEX_RECORD_STARTED " +
-                "session=${rec.audioSessionId} inputRouteType=${rec.routedDevice?.type ?: -1} " +
-                "aecEnabled=$aecEnabled hasControl=${echoCanceler?.hasControl() == true}")
-            check(rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                "Запись с микрофона не запустилась"
+            // The call preset on this Redmi can suppress distant speech before Vosk sees it.
+            // Keep one capture session, including when the PC borrows the microphone.
+            val cable = context.registerReceiver(null, android.content.IntentFilter(
+                "android.hardware.usb.action.USB_STATE"))?.getBooleanExtra("connected", false) == true
+            val preferSpeech = KernelWebcam.paired && !pcStandby && !cable &&
+                AssistantVoiceCommandParser.isBareName("джарвис", AssistantClockSettingsStore.load(context).name)
+            val rec = openWakeInput(preferSpeech, ::releaseInput) { speech ->
+                val source = if (speech) MediaRecorder.AudioSource.VOICE_RECOGNITION
+                    else MediaRecorder.AudioSource.VOICE_COMMUNICATION
+                openInput(source, minBuffer)
             }
             recordingThread = Thread({ readLoop(rec) }, "CassandraSingleMic").apply { start() }
         } catch (e: Exception) {
             running.set(false)
-            runCatching { echoCanceler?.release() }
-            echoCanceler = null
-            runCatching { recorder?.release() }
-            recorder = null
+            releaseInput()
             leaveLocalDuplexMode()
             throw e
         }
@@ -478,10 +497,7 @@ class WakeAudioCapture(
         streamingThread?.join(500L)
         recordingThread = null
         streamingThread = null
-        runCatching { echoCanceler?.release() }
-        echoCanceler = null
-        runCatching { recorder?.release() }
-        recorder = null
+        releaseInput()
         leaveLocalDuplexMode() // Before ChatGPT Voice is launched.
         main.post { onInputLevel(0f) }
     }
@@ -490,10 +506,71 @@ class WakeAudioCapture(
     // This prevents a partial name-only hypothesis from launching ChatGPT before
     // a following "выключи микрофон" has been recognized.
 
+    @Volatile private var hypothesisId = 0L
+
+    private fun retryName(result: JSONObject, fed: Long, epoch: Long, id: Long, original: String) {
+        val clip = runCatching {
+            val words = result.getJSONArray("result")
+            val history = synchronized(lock) {
+                shortHistory.toList().takeLast(minOf(fed, PRE_ROLL_CHUNKS.toLong()).toInt())
+            }
+            FirstNameCheck.clip(history, fed, words.getJSONObject(0).getDouble("start"),
+                words.getJSONObject(words.length() - 1).getDouble("end"))
+        }.getOrNull()
+        val started = android.os.SystemClock.elapsedRealtime()
+        val test = wakeDryRun(context)
+        fun current() = synchronized(lock) {
+            running.get() && mode == Mode.WAKE && dictation == null && streamGeneration == epoch &&
+                hypothesisId == id && android.os.SystemClock.elapsedRealtime() - started < 2500
+        }
+        main.post {
+            if (!current()) return@post
+            if (clip == null || !canRetryName() || !verifying.compareAndSet(false, true)) {
+                onRecognizedPhrase(original)
+                return@post
+            }
+            Thread({
+                val pass = try {
+                    val decoder = synchronized(verifierLock) {
+                        if (!running.get()) return@Thread
+                        Recognizer(model, SAMPLE_RATE.toFloat(), FirstNameCheck.grammar(original))
+                    }
+                    decoder.use {
+                        it.setWords(true)
+                        it.acceptWaveForm(clip, clip.size)
+                        val result = JSONObject(it.finalResult)
+                        val words = result.optJSONArray("result")
+                        if (words?.length() != 1) false else {
+                            val word = words.getJSONObject(0)
+                            FirstNameCheck.confirmed(result.optString("text"), word.optDouble("conf"),
+                                word.optDouble("end") - word.optDouble("start"))
+                        }
+                    }
+                } catch (_: Exception) {
+                    false
+                } finally {
+                    verifying.set(false)
+                }
+                main.post completed@{
+                    if (!current() || test != wakeDryRun(context)) return@completed
+                    val useName = pass && canRetryName() && KernelWebcam.liveMicKey() == null
+                    if (test) android.util.Log.d("LindaWake", "retryName=$useName")
+                    onRecognizedPhrase(if (useName) "джарвис" else original)
+                }
+            }, "LindaCheckFirst").start()
+        }
+    }
+
     private fun readLoop(rec: AudioRecord) {
         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
         val readBuffer = ByteArray(CHUNK_BYTES)
         var reads = 0L
+        var fed = 0L
+        var lastWordEnd = Double.NEGATIVE_INFINITY
+        val retryEnabled = rec.audioSource == MediaRecorder.AudioSource.VOICE_RECOGNITION
+        var testPeak = 0.0
+        var testFrames = 0
+        var testDecodeMs = 0L
         var lastGeneration = streamGeneration
         var lastSink = dictation
         var lastRequest: UsbMicRoute.Ticket? = null
@@ -561,21 +638,20 @@ class WakeAudioCapture(
                 if (filled < readBuffer.size) continue
                 val data = readBuffer.copyOf()
                 filled = 0
-                var energy = 0.0
-                var sampleCount = 0
-                var i = 0
-                while (i + 1 < data.size) {
-                    val sample = ((data[i + 1].toInt() shl 8) or (data[i].toInt() and 0xff)).toShort().toInt()
-                    energy += sample.toDouble() * sample
-                    sampleCount++
-                    i += 2
-                }
-                if (sampleCount > 0) {
-                    val rms = sqrt(energy / sampleCount) / 32768.0
-                    // Display sensitivity only. Do NOT modify PCM delivered to Vosk.
-                    // Same RMS/dBFS mapping as OUT, but the mic meter needs
-                    // its own display-only gain: x80 (was x5). The original
-                    // captured PCM passed to Vosk is never amplified.
+                val rms = FirstNameCheck.rms(data)
+                if (data.size >= 2) {
+                    if (BuildConfig.DEBUG) {
+                        testPeak = maxOf(testPeak, rms)
+                        if (++testFrames == 10) {
+                            testFrames = 0
+                            if (wakeDryRun(context)) android.util.Log.d("LindaWake",
+                                "peakDb=" + (20 * log10(testPeak.coerceAtLeast(1e-6))).toInt() +
+                                    " decodeMs=$testDecodeMs")
+                            testPeak = 0.0
+                            testDecodeMs = 0
+                        }
+                    }
+                    // Display-only gain, independent of the decoder.
                     val displayRms = rms * 80.0
                     val db = 20.0 * log10(displayRms.coerceAtLeast(1.0e-6))
                     val linear = ((db + 48.0) / 42.0).coerceIn(0.0, 1.0).toFloat()
@@ -629,18 +705,29 @@ class WakeAudioCapture(
                     }
                 }
                 if (currentMode == Mode.WAKE) {
+                    val decodeStart = if (BuildConfig.DEBUG) android.os.SystemClock.elapsedRealtime() else 0L
                     if (needsNewRecognizer) {
                         recognizer?.close()
-                        recognizer = Recognizer(model, SAMPLE_RATE.toFloat())
+                        recognizer = Recognizer(model, SAMPLE_RATE.toFloat()).apply {
+                            if (retryEnabled) setWords(true)
+                        }
+                        fed = 0L
+                        lastWordEnd = Double.NEGATIVE_INFINITY
                         needsNewRecognizer = false
                     }
                     val vosk = recognizer ?: continue
-                    val finalized = vosk.acceptWaveForm(data, data.size)
+                    val input = if (retryEnabled)
+                        FirstNameCheck.decoderInput(data, rms)
+                    else data
+                    val finalized = vosk.acceptWaveForm(input, input.size)
                     reads++
+                    fed++
                     val json = if (finalized) vosk.result else vosk.partialResult
-                    val rawHypothesis = runCatching {
-                        JSONObject(json).optString(if (finalized) "text" else "partial", "")
-                    }.getOrDefault("").trim()
+                    if (BuildConfig.DEBUG) testDecodeMs = maxOf(testDecodeMs,
+                        android.os.SystemClock.elapsedRealtime() - decodeStart)
+                    val result = runCatching { JSONObject(json) }.getOrNull() ?: continue
+                    val rawHypothesis = result.optString(if (finalized) "text" else "partial", "").trim()
+                    if (rawHypothesis.isNotBlank()) hypothesisId++
                     if (rawHypothesis != lastPartial && (finalized || reads % 2L == 0L)) {
                         lastPartial = rawHypothesis
                         val epoch = ticket
@@ -652,6 +739,15 @@ class WakeAudioCapture(
                         }
                     }
                     if (finalized && rawHypothesis.isNotBlank()) {
+                        if (retryEnabled) {
+                            val words = result.optJSONArray("result")
+                            val pause = (words?.optJSONObject(0)?.optDouble("start") ?: Double.NaN) - lastWordEnd
+                            lastWordEnd = words?.optJSONObject(words.length() - 1)?.optDouble("end") ?: fed / 10.0
+                            if (FirstNameCheck.candidate(rawHypothesis, pause)) {
+                                retryName(result, fed, ticket, hypothesisId, rawHypothesis)
+                                continue
+                            }
+                        }
                         val epoch = ticket
                         main.post {
                             val valid = synchronized(lock) {
@@ -705,4 +801,23 @@ class WakeAudioCapture(
             }
         }
     }
+}
+
+// Vosk can occupy the reader for over a second on the first word. AudioRecord
+// keeps capturing during that time. Capacity does not change the 10 ms reads.
+internal fun wakeBufferBytes(minBytes: Int, speech: Boolean): Int {
+    val twoSecondsPcm16 = WakeAudioCapture.SAMPLE_RATE * 2 * 2
+    return maxOf(minBytes * 2, if (speech) twoSecondsPcm16 else 8192)
+}
+
+/** Only fall back on input setup failure. Close the first session before opening another. */
+internal inline fun <T> openWakeInput(speech: Boolean, release: () -> Unit, open: (Boolean) -> T): T {
+    if (speech) try {
+        return open(true)
+    } catch (failure: Exception) {
+        if (failure !is IllegalStateException && failure !is IllegalArgumentException &&
+            failure !is UnsupportedOperationException) throw failure
+        release()
+    }
+    return open(false)
 }

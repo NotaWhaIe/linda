@@ -5,6 +5,16 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class BatteryModeTest {
+    @Test fun usedMemoryCountsAvailableBytesAndRejectsBadReadings() {
+        assertEquals("0%", usedPercent(100, 100))
+        assertEquals("100%", usedPercent(100, 0))
+        assertEquals("7%", usedPercent(110L shl 30, 102L shl 30))
+        assertEquals("47%", usedPercent(3872200L * 1024, 2038708L * 1024))
+        assertEquals("—", usedPercent(0, 0))
+        assertEquals("—", usedPercent(100, 101))
+        assertEquals("—", usedPercent(100, -1))
+    }
+
     private val usb = BatteryManager.BATTERY_PLUGGED_USB
 
     @Test fun redmiChargesAndDischargesWithCableConnected() {
@@ -15,8 +25,8 @@ class BatteryModeTest {
 
     @Test fun pluggedInAndNearlyZeroNetCurrent() {
         for (current in listOf(-20000, 0, 1300, 20000))
-            assertEquals("Питается от сети", batteryMode(usb, BatteryManager.BATTERY_STATUS_NOT_CHARGING, 0, current))
-        assertEquals("Питается от сети", batteryMode(usb, BatteryManager.BATTERY_STATUS_DISCHARGING, -1500))
+            assertEquals("От сети", batteryMode(usb, BatteryManager.BATTERY_STATUS_NOT_CHARGING, 0, current))
+        assertEquals("От сети", batteryMode(usb, BatteryManager.BATTERY_STATUS_DISCHARGING, -1500))
     }
 
     @Test fun noCableOrNoCurrentSensor() {
@@ -32,7 +42,7 @@ class BatteryModeTest {
         assertEquals("Разряжается", batteryMode(usb, paused, 0, -20001))
         assertEquals("Заряжается", batteryMode(usb, paused, 0, 20001))
         assertEquals("Заряжается", batteryMode(usb, BatteryManager.BATTERY_STATUS_DISCHARGING, -240000, 742400))
-        assertEquals("Питается от сети", batteryMode(usb, paused, -240000, 0))
+        assertEquals("От сети", batteryMode(usb, paused, -240000, 0))
         assertEquals("От АКБ", batteryMode(0, paused, 0, 742400))
     }
 

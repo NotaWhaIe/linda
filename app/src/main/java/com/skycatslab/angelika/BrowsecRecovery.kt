@@ -106,8 +106,13 @@ internal class BrowsecRecovery(
             scheduleReconnect(RETRY_MS)
             return
         }
-        val openedApp = service.rootInActiveWindow?.packageName?.toString() != PACKAGE
+        val foreground = service.rootInActiveWindow?.packageName?.toString()
+        val openedApp = foreground != PACKAGE
         if (openedApp) {
+            if (foreground != service.packageName || !MainActivity.canShowUsbPreview()) {
+                scheduleReconnect(RETRY_MS)
+                return
+            }
             val intent = service.packageManager.getLaunchIntentForPackage(PACKAGE) ?: return
             try {
                 service.startActivity(intent)
@@ -162,9 +167,20 @@ internal class BrowsecRecovery(
         attempt = null
         handler.removeCallbacks(checkScreen)
         MonitorLog.add(service, "BROWSEC_RECONNECT_FINISHED connected=$connected")
-        if (current.openedApp && service.rootInActiveWindow?.packageName?.toString() == PACKAGE) {
-            service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+        if (current.openedApp) restoreClock(0)
+    }
+
+    private fun restoreClock(scan: Int, requested: Boolean = false) {
+        if (!registered || attempt != null || !canOpen() || power?.isInteractive != true ||
+            keyguard?.isKeyguardLocked != false) return
+        val foreground = service.rootInActiveWindow?.packageName?.toString()
+        val action = clockReturnAction(foreground, service.packageName, scan, requested)
+        when (action) {
+            ClockReturn.STOP -> return
+            ClockReturn.RESTORE -> MainActivity.restoreClockTask()
+            ClockReturn.WAIT -> Unit
         }
+        handler.postDelayed({ restoreClock(scan + 1, requested || action == ClockReturn.RESTORE) }, SCAN_MS)
     }
 
     private companion object {
@@ -175,4 +191,14 @@ internal class BrowsecRecovery(
         const val SCAN_MS = 500L
         const val SCREEN_TIMEOUT_MS = 12_000L
     }
+}
+
+internal enum class ClockReturn { WAIT, RESTORE, STOP }
+
+// VPN validation can precede the first Browsec window. Never send Back to an unknown app.
+internal fun clockReturnAction(foreground: String?, linda: String, scan: Int, requested: Boolean = false): ClockReturn = when {
+    scan >= 6 -> ClockReturn.STOP
+    foreground == "com.browsec.vpn" -> ClockReturn.RESTORE
+    foreground == null || (foreground == linda && !requested && scan < 2) -> ClockReturn.WAIT
+    else -> ClockReturn.STOP
 }
